@@ -595,7 +595,21 @@ export async function main() {
       await waitFrame(pageA, DASH, 'Publishes a critical evacuation broadcast')
       await pageA.clickText('Initiate', { frame: DASH })
       await waitFrame(pageA, DASH, 'Evacuation active')
-      await waitFrame(pageA, DASH, `${hurricaneName} · Cat ${hurricaneCategory}`)
+      // The combined status line is responsive: below 1440px the incident name and
+      // category sit in the accessible status label instead of the visible pill.
+      // Keep the same evidence by checking the status DOM and accessible name.
+      await pageA.waitFor(
+        `(() => {
+          const d = document.querySelector(${JSON.stringify(DASH)})?.contentDocument;
+          const status = d?.querySelector('[data-hx-status]');
+          if (!status || !d.body.innerText.includes('Evacuation active')) return false;
+          const text = status.textContent || '';
+          const label = status.getAttribute('aria-label') || '';
+          return text.includes(${JSON.stringify(`${hurricaneName} · Cat ${hurricaneCategory}`)})
+            && label.includes(${JSON.stringify(`${hurricaneName}, category ${hurricaneCategory}`)});
+        })()`,
+        { label: `active status identifies ${hurricaneName} category ${hurricaneCategory}`, timeoutMs: 45_000 },
+      )
       assert(!(await pageA.frameText(DASH)).includes('Publishes a critical evacuation broadcast'), 'initiate dialog stayed open')
       await pageA.screenshot(join(ARTIFACTS, '03-initiated.png'))
       return `${broadcastTitle}; status active in this browser`
