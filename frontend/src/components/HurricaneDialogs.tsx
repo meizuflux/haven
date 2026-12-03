@@ -5,7 +5,8 @@ import { errorMessage } from '../lib/ops'
 import { Modal } from './ui'
 
 // null while the first status request is in flight; 'unavailable' when the
-// latest request failed. Only a successful response can mean peace or active.
+// latest request failed or finished without a usable status. Only a status
+// object for the selected disaster can mean peace or active.
 export function useHurricanePhase(): HurricanePhaseState | null {
   return useData().hurricanePhase
 }

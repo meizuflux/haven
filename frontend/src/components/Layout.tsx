@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, NavLink, Outlet } from 'react-router-dom'
 import {
   Bell, ChevronDown, CloudLightning, FileText, LayoutDashboard, LogOut, Map, Megaphone, PackageSearch, RefreshCw, RotateCcw, Route, Send, Truck, Users, Warehouse,
@@ -14,12 +14,19 @@ import { InitiateHurricaneDialog, ResetHurricaneDialog, useHurricanePhase } from
 
 type NavItem = { to: string; label: string; icon: LucideIcon; end?: boolean; count?: number; preview?: boolean }
 type NavGroup = { group?: string; items: NavItem[] }
+type HurricaneDialog = { kind: 'initiate' | 'reset'; disasterId: string | null }
 
 export default function Layout() {
   const { user, logout } = useAuth()
   const d = useData()
   const phase = useHurricanePhase()
-  const [dialog, setDialog] = useState<'initiate' | 'reset' | null>(null)
+  const [dialog, setDialog] = useState<HurricaneDialog | null>(null)
+  // A confirmation opened for one disaster must not act on another after the
+  // selection changes. Hide it immediately and drop it from state.
+  const openDialog = dialog?.disasterId === d.disasterId ? dialog : null
+  useEffect(() => {
+    if (dialog && dialog.disasterId !== d.disasterId) setDialog(null)
+  }, [d.disasterId, dialog])
   const hurricane = d.hurricane?.hurricane
   const helpOpen = d.reports.filter(isOpenHelp).length
   const nav: NavGroup[] = [
@@ -100,8 +107,8 @@ export default function Layout() {
           )}
           <span className="spacer" />
           <button className="hx-sync" onClick={() => d.refresh()} title="Refresh now"><RefreshCw size={13} /> Synced {d.lastSync ? timeAgo(d.lastSync) : '…'}</button>
-          {phase === 'peace' && <button className="btn btn-danger" onClick={() => setDialog('initiate')}><CloudLightning size={14} /> Initiate hurricane</button>}
-          {phase === 'active' && <button className="btn" onClick={() => setDialog('reset')}><RotateCcw size={14} /> Stop disaster</button>}
+          {phase === 'peace' && <button className="btn btn-danger" onClick={() => setDialog({ kind: 'initiate', disasterId: d.disasterId })}><CloudLightning size={14} /> Initiate hurricane</button>}
+          {phase === 'active' && <button className="btn" onClick={() => setDialog({ kind: 'reset', disasterId: d.disasterId })}><RotateCcw size={14} /> Stop disaster</button>}
           <Link className="btn btn-primary" to="/comms/broadcasts"><Send size={14} /> Send broadcast</Link>
         </header>
         {errs.length > 0 ? (
@@ -109,8 +116,8 @@ export default function Layout() {
         ) : <div />}
         <main className="hx-content"><Outlet /></main>
       </div>
-      {dialog === 'initiate' && <InitiateHurricaneDialog onClose={() => setDialog(null)} />}
-      {dialog === 'reset' && <ResetHurricaneDialog onClose={() => setDialog(null)} />}
+      {openDialog?.kind === 'initiate' && <InitiateHurricaneDialog onClose={() => setDialog(null)} />}
+      {openDialog?.kind === 'reset' && <ResetHurricaneDialog onClose={() => setDialog(null)} />}
     </div>
   )
 }

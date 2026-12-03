@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isKnownHurricanePhase, resolveHurricanePhase } from '../src/lib/hurricane'
+import { resolveHurricanePhase } from '../src/lib/hurricane'
 import { nextSyncTime } from '../src/lib/refresh'
 import type { HurricaneStatus } from '../src/api/types'
 
@@ -18,10 +18,6 @@ const status = (phase: 'peace' | 'active', id = disasterId): HurricaneStatus => 
 test('a successful status response keeps its phase', () => {
   assert.equal(resolveHurricanePhase(status('peace'), disasterId, true, null), 'peace')
   assert.equal(resolveHurricanePhase(status('active'), disasterId, true, null), 'active')
-  assert.equal(isKnownHurricanePhase('peace'), true)
-  assert.equal(isKnownHurricanePhase('active'), true)
-  assert.equal(isKnownHurricanePhase('unavailable'), false)
-  assert.equal(isKnownHurricanePhase(null), false)
 })
 
 test('a failed status request is unavailable, never peace, even with cached data', () => {
@@ -29,6 +25,10 @@ test('a failed status request is unavailable, never peace, even with cached data
   assert.equal(resolveHurricanePhase(status('peace'), disasterId, true, 'Could not reach the Haven server.'), 'unavailable')
   assert.equal(resolveHurricanePhase(status('active'), disasterId, true, 'Could not reach the Haven server.'), 'unavailable')
   assert.equal(resolveHurricanePhase(null, disasterId, true, 'Could not reach the Haven server.'), 'unavailable')
+
+  // Any non-null error string is a failure, even an empty one.
+  assert.equal(resolveHurricanePhase(status('peace'), disasterId, true, ''), 'unavailable')
+  assert.equal(resolveHurricanePhase(null, disasterId, true, ''), 'unavailable')
 })
 
 test('the first status request is unknown until it resolves', () => {
@@ -44,8 +44,10 @@ test('a status from another disaster is never shown as the current phase', () =>
   assert.equal(resolveHurricanePhase(status('active', otherDisasterId), null, true, null), 'unavailable')
 })
 
-test('a successful response without a status row is peace, and later success recovers', () => {
-  assert.equal(resolveHurricanePhase(null, disasterId, true, null), 'peace')
+test('a completed request without a usable status is unavailable, and later success recovers', () => {
+  // Both clients synthesize a peace HurricaneStatus, so a missing status after
+  // a completed poll means no usable response, not peace.
+  assert.equal(resolveHurricanePhase(null, disasterId, true, null), 'unavailable')
 
   // Failure makes the phase unavailable; a later successful poll restores it.
   const failed = resolveHurricanePhase(status('peace'), disasterId, true, 'offline')
