@@ -23,8 +23,8 @@ Old dashboard links such as `/families/family_0000` redirect to the same path un
 - `VITE_DASHBOARD_URL` and `VITE_RESIDENT_URL` override the embedded URLs during development. The
   production defaults are `/dashboard/` and `/resident/`.
 - The resident build must mount under `/resident/` and keep its assets and client routes nested
-  there. Expo's `experiments.baseUrl` is the expected place to configure this; the current export is
-  still rooted at `/`.
+  there. Build it with `HAVEN_RESIDENT_BASE_URL=/resident` so Expo's `experiments.baseUrl` prefixes
+  the export, and set `EXPO_PUBLIC_API_SAME_ORIGIN=1` so its API calls use the page origin.
 - The shell never imports the data adapter, auth provider, or seed. The operator and resident apps
   own their data and auth paths. The shell only supplies the two mounted frames and the shared origin.
 - Reset is a shell control. It dispatches `haven:demo-reset` on the parent window, posts the same
