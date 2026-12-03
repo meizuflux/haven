@@ -26,6 +26,7 @@ const RUNTIME = join(REPO, '.runtime/demo-smoke')
 const BUILD = join(RUNTIME, 'build')
 const WWW = join(RUNTIME, 'www')
 const DB = join(RUNTIME, 'db/demo.sqlite3')
+const APP_DB = join(RUNTIME, 'db/app.sqlite3')
 const LOG = join(RUNTIME, 'access.jsonl')
 const REPORT = join(RUNTIME, 'report.json')
 const ARTIFACTS = join(RUNTIME, 'artifacts')
@@ -123,11 +124,11 @@ function assemble(frontendDist, residentDist) {
 async function startBackend() {
   const port = await freePort()
   const backend = join(REPO, 'backend')
-  log(`$ DATABASE_PATH=${DB} uv run --locked uvicorn haven.app:app --host 127.0.0.1 --port ${port}`)
+  log(`$ DATABASE_PATH=${APP_DB} DEMO_DATABASE_PATH=${DB} uv run --locked uvicorn haven.app:app --host 127.0.0.1 --port ${port}`)
   const proc = spawn(
     'uv',
     ['run', '--locked', 'uvicorn', 'haven.app:app', '--no-proxy-headers', '--host', '127.0.0.1', '--port', String(port)],
-    { cwd: backend, env: { ...process.env, DATABASE_PATH: DB }, stdio: ['ignore', 'pipe', 'pipe'] },
+    { cwd: backend, env: { ...process.env, DATABASE_PATH: APP_DB, DEMO_DATABASE_PATH: DB }, stdio: ['ignore', 'pipe', 'pipe'] },
   )
   let output = ''
   proc.stdout?.on('data', (chunk) => (output += chunk))
@@ -162,10 +163,10 @@ async function api(origin, path, token, init = {}) {
 }
 
 async function readBaseline(origin) {
-  // The anonymous demo reads only the public demo routes; no credential or session is involved.
-  const disasters = await api(origin, '/api/disasters')
+  // The anonymous demo reads only the isolated public demo routes; no credential or session is involved.
+  const disasters = await api(origin, '/api/demo/disasters')
   const disasterList = disasters.body?.disasters
-  assert(disasters.status === 200 && Array.isArray(disasterList), `disasters endpoint did not return a list: ${disasters.status} ${JSON.stringify(disasters.body)}`)
+  assert(disasters.status === 200 && Array.isArray(disasterList), `demo disasters endpoint did not return a list: ${disasters.status} ${JSON.stringify(disasters.body)}`)
   const disaster = disasterList.find((item) => item.status === 'active') ?? disasterList[0]
   assert(disaster, 'seeded disaster is missing')
 
@@ -175,11 +176,14 @@ async function readBaseline(origin) {
   const plan = await api(origin, `/api/demo/families/${DEMO_RESIDENT_ID}/plan`)
   assert(plan.status === 200 && plan.body?.shelter, `resident plan did not load: ${plan.status} ${JSON.stringify(plan.body)}`)
 
-  const hurricane = await api(origin, `/api/disasters/${disaster.id}/hurricane`)
+  const hurricane = await api(origin, `/api/demo/disasters/${disaster.id}/hurricane`)
   assert(hurricane.status === 200 && hurricane.body?.phase === 'peace', 'seeded disaster is not at peace')
 
-  const updates = await api(origin, `/api/disasters/${disaster.id}/updates`)
+  const updates = await api(origin, `/api/demo/disasters/${disaster.id}/updates`)
   assert(updates.status === 200, `updates endpoint failed: ${updates.status}`)
+
+  const shelters = await api(origin, `/api/demo/disasters/${disaster.id}/shelters`)
+  assert(shelters.status === 200, `shelters endpoint failed: ${shelters.status}`)
 
   const reports = await api(origin, `/api/demo/disasters/${disaster.id}/reports`)
   assert(reports.status === 200, `reports endpoint failed: ${reports.status}`)
@@ -194,6 +198,7 @@ async function readBaseline(origin) {
     family: family.body,
     plan: plan.body,
     hurricane: hurricane.body,
+    shelter_ids: (shelters.body?.shelters ?? []).map((shelter) => shelter.id),
     update_ids: (updates.body?.updates ?? []).map((update) => update.id),
     report_ids: (reports.body?.reports ?? []).map((report) => report.id),
     family_total: families.body.total,
@@ -227,7 +232,10 @@ async function main() {
   rmSync(ARTIFACTS, { recursive: true, force: true })
   mkdirSync(ARTIFACTS, { recursive: true })
   mkdirSync(dirname(DB), { recursive: true })
-  for (const suffix of ['', '-wal', '-shm', '-journal']) rmSync(DB + suffix, { force: true })
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    rmSync(DB + suffix, { force: true })
+    rmSync(APP_DB + suffix, { force: true })
+  }
   const source = gitState()
   log(`\nSource ${source.head} on ${source.branch}${source.status.length ? ` with ${source.status.length} uncommitted path(s)` : ' (clean)'}`)
 
@@ -245,8 +253,11 @@ async function main() {
   assemble(frontendDist, residentDist)
 
   log('\n== Isolated backend database ==')
-  run('just', ['demo-data'], { cwd: join(REPO, 'backend'), env: { ...process.env, DATABASE_PATH: DB } })
-  assert(existsSync(DB), 'just demo-data did not create the isolated database')
+  run('just', ['demo-data'], {
+    cwd: join(REPO, 'backend'),
+    env: { ...process.env, DATABASE_PATH: APP_DB, DEMO_DATABASE_PATH: DB },
+  })
+  assert(existsSync(DB), 'just demo-data did not create the isolated demo database')
 
   const backend = await startBackend()
   const server = await createOriginServer({
@@ -288,16 +299,20 @@ async function main() {
       assert(response.status === 200 && body.status === 'ok', `unexpected health response ${response.status} ${JSON.stringify(body)}`)
       return `${response.status} ${JSON.stringify(body)}`
     })
-    await check('seeded API reachable through the origin', async () => {
-      const response = await api(origin, '/api/disasters')
+    await check('seeded demo API is reachable through the origin', async () => {
+      const response = await api(origin, '/api/demo/disasters')
       const ids = Array.isArray(response.body?.disasters) ? response.body.disasters.map((item) => item.id) : []
-      assert(response.status === 200, `unexpected disasters response ${response.status}`)
+      assert(response.status === 200, `unexpected demo disasters response ${response.status}`)
       assert(ids.includes(baseline.disaster.id), `seeded disaster ${baseline.disaster.id} missing from ${JSON.stringify(ids)}`)
       return `${response.status} ${ids.join(',')}`
     })
-    await check('public demo reads are scoped and protected routes stay closed', async () => {
+    await check('demo reads are isolated and protected routes stay closed', async () => {
       const demo = await api(origin, `/api/demo/disasters/${baseline.disaster.id}/families?limit=1`)
       assert(demo.status === 200 && demo.body?.total === baseline.householdCount, 'demo family list is not scoped to the seeded disaster')
+      // The ordinary application database was initialized empty and must not feed demo reads.
+      const application = await api(backend.origin, '/api/disasters')
+      assert(application.status === 200 && Array.isArray(application.body?.disasters), 'application disasters route failed')
+      assert(application.body.disasters.length === 0, 'the application database was unexpectedly seeded')
       // Probe the backend directly so the intentionally unauthorized calls do not pollute the
       // browser/origin request log used as network evidence below.
       const other = await api(backend.origin, '/api/demo/disasters/another-disaster/families')
@@ -306,7 +321,7 @@ async function main() {
       assert(protectedFamily.status === 401, `protected family route is open without a token: ${protectedFamily.status}`)
       const protectedPreview = await api(backend.origin, `/api/disasters/${baseline.disaster.id}/evacuation/preview`)
       assert(protectedPreview.status === 401, `operator preview is open without a token: ${protectedPreview.status}`)
-      return 'demo 200, other disaster 404, protected family/preview 401'
+      return 'demo 200, empty application DB isolated, other disaster 404, protected family/preview 401'
     })
 
     pageA = await launchBrowser()
@@ -455,7 +470,7 @@ async function main() {
       })()`)
       const apiPaths = server.requests.map((entry) => entry.path)
       for (const expected of [
-        '/api/disasters',
+        '/api/demo/disasters',
         `/api/demo/families/${DEMO_RESIDENT_ID}`,
         `/api/demo/families/${DEMO_RESIDENT_ID}/plan`,
         `/api/demo/disasters/${baseline.disaster.id}/families`,
@@ -474,11 +489,12 @@ async function main() {
       const apiRequests = server.requests.filter((entry) => entry.path.startsWith('/api/'))
       const methods = Array.from(new Set(apiRequests.map((entry) => entry.method))).sort()
       assert(methods.length === 1 && methods[0] === 'GET', `non-read API methods reached the server: ${methods.join(',')}`)
+      assert(apiRequests.every((entry) => entry.path.startsWith('/api/demo/')), 'a browser read escaped the isolated demo routes')
       assert(!apiRequests.some((entry) => entry.path === '/api/auth/login'), 'the browser called the login endpoint')
       assert(!apiRequests.some((entry) => entry.path.includes('/hurricane/initiate')), 'the browser called the shared initiate endpoint')
       assert(!apiRequests.some((entry) => entry.path === '/api/families' || entry.path.startsWith('/api/families/')), 'the browser called the protected family routes')
       assert(apiRequests.every((entry) => entry.status === 200), 'an API request failed')
-      return `${apiRequests.length} GET-only API requests; no login, initiate, or family write`
+      return `${apiRequests.length} GET-only /api/demo requests; no login, initiate, or family write`
     })
 
     await check('both final builds and their assets were served from the single origin', async () => {
@@ -505,7 +521,7 @@ async function main() {
       source,
       origin,
       backend_origin: backend.origin,
-      database: DB,
+      database: { demo: DB, application: APP_DB },
       baseline: {
         disaster_id: baseline.disaster.id,
         resident_family_id: DEMO_RESIDENT_ID,

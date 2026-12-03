@@ -34,14 +34,22 @@ The resident build is also compiled with `EXPO_PUBLIC_API_SAME_ORIGIN=1`, so its
 relative `/api/...` URLs against the page origin instead of `http://127.0.0.1:8000`. This is the
 one-origin contract required for both frames to share `localStorage`.
 
-The demo reads only the public, read-only routes under `/api/demo/...` plus the public disaster,
-shelter, update, and hurricane routes. It never signs in, creates a session, or writes to the
-database; initiate publishes only to the browser overlay. The protected `/api/families...` and
-operator preview routes stay closed (401 without a token).
+The demo reads only the isolated, read-only routes under `/api/demo/...`. It never signs in, creates
+a session, or writes to the database; initiate publishes only to the browser overlay. The protected
+`/api/families...` and operator preview routes stay closed (401 without a token), and the ordinary
+`/api/disasters` surface reads a separate application database.
 
-The disposable database is `.runtime/demo-smoke/db/demo.sqlite3`. `just demo-data` recreates it and
-the browser only writes visitor edits to a browser overlay, so the seeded database must stay
-unchanged for the whole run.
+Two SQLite files are used:
+
+| File | Purpose |
+| --- | --- |
+| `.runtime/demo-smoke/db/demo.sqlite3` | Disposable synthetic demo seed, `DEMO_DATABASE_PATH` |
+| `.runtime/demo-smoke/db/app.sqlite3` | Empty application database, `DATABASE_PATH` |
+
+`just demo-data` recreates only the demo file. Demo routes fail closed (`404 demo_not_configured`)
+when `DEMO_DATABASE_PATH` is unset or missing, so a deployment without the disposable source cannot
+serve anonymous demo data. The browser only writes visitor edits to a browser overlay, so the seeded
+demo database must stay unchanged for the whole run.
 
 `app/app.config.js` supplies `experiments.baseUrl` from `HAVEN_RESIDENT_BASE_URL`. Leaving the
 variable unset keeps `expo start --web` at the root for local development.
@@ -51,19 +59,19 @@ variable unset keeps `expo start --web` at the root for local development.
 The harness asserts:
 
 1. The landing page renders the hero, both entry links, and the demo facts.
-2. Public demo reads are scoped to the demo disaster, while a non-demo disaster is 404 and the
-   protected family/preview routes are 401 without a token.
+2. Demo reads are isolated to `DEMO_DATABASE_PATH`: the empty application database stays empty,
+   a non-demo disaster is 404, and the protected family/preview routes are 401 without a token.
 3. The operator dashboard mounts inside the shell at `/dashboard/` with no sign-in gate.
-4. The evacuation comparison returns the live API totals (Haven 0 unmet vs nearest-shelter 450).
+4. The evacuation comparison returns the live demo totals (Haven 0 unmet vs nearest-shelter 450).
 5. Initiate publishes a critical broadcast and changes the browser's phase to active.
 6. The resident view shows the broadcast above the same assigned shelter as the API plan, with no
    onboarding prompt.
 7. Reload preserves the active order in both frames, and switching views keeps it.
 8. A second browser profile still sees the peace baseline (independent `localStorage`).
 9. Reset restores both frames to peace without removing the assigned shelter.
-10. The seeded API baseline fingerprint is unchanged after the walkthrough and reset.
-11. The browser made only GET requests to the public `/api` routes and requested no `/demo/*.json`
-    seed fallback; no login, initiate, or family write reached the server.
+10. The demo baseline fingerprint is unchanged after the walkthrough and reset.
+11. The browser made only GET requests to `/api/demo/...` and requested no `/demo/*.json` seed
+    fallback; no login, initiate, family write, or application-database read reached the server.
 12. Both builds' assets were served under `/assets/` and `/resident/_expo/` without failures.
 13. There were no uncaught browser runtime exceptions or console errors.
 
@@ -75,19 +83,18 @@ The run writes:
 - `.runtime/demo-smoke/access.jsonl` — every request served by the origin, including proxy status
 - `.runtime/demo-smoke/artifacts/*.png` — landing, comparison, initiated, resident, second browser, reset
 
-The request log is the network evidence for the seed contract: a passing run contains only GET
-requests to `/api/demo/...`, `/api/disasters...`, `/api/shelters...`, and the other public read
-routes, with no `/api/auth/login`, no write method, and no `/demo/v1/seed.json`,
-`/demo/seed.v1.json`, or any other `/demo/*.json` request.
+The request log is the network evidence for the isolated contract: a passing run contains only GET
+requests to `/api/demo/...`, with no `/api/auth/login`, no write method, no application-database
+read, and no `/demo/v1/seed.json`, `/demo/seed.v1.json`, or any other `/demo/*.json` request.
 
-## Demo-read scope
+## Demo-read isolation
 
-`/api/demo/...` is gated by the demo disaster ID (`golden_gate_hurricane`); another disaster returns
-404 and the protected routes remain closed. The disposable seed is entirely synthetic: all 1,000
-family owners match `synthetic-family-*`. The routes do not additionally filter by owner identity, so
-a record introduced into the same demo disaster would be publicly readable through them. See
-`.runtime/demo-smoke/audit.md` for the reproduction and the recommendation to add a synthetic/demo
-marker or an explicit disposable-demo-mode gate before any deployment that could hold real records.
+`/api/demo/...` opens `DEMO_DATABASE_PATH` for every collection, detail, and derived response. The
+application database is never consulted, so a record introduced into `golden_gate_hurricane` in the
+normal database cannot appear in the demo, and previews/alerts are computed only from the seeded
+demo rows. When `DEMO_DATABASE_PATH` is unset or the file is missing, every demo route returns
+`404 demo_not_configured`; there is no fallback to `DATABASE_PATH`. `just demo-data` seeds the demo
+file without creating a second seed artifact.
 
 ## Build outputs and ignore rules
 

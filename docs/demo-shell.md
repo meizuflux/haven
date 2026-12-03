@@ -27,6 +27,9 @@ Old dashboard links such as `/families/family_0000` redirect to the same path un
   the export, and set `EXPO_PUBLIC_API_SAME_ORIGIN=1` so its API calls use the page origin.
 - The shell never imports the data adapter, auth provider, or seed. The operator and resident apps
   own their data and auth paths. The shell only supplies the two mounted frames and the shared origin.
+- Both frames read the anonymous demo through `/api/demo/...`. The server must set
+  `DEMO_DATABASE_PATH` to the disposable file created by `just demo-data`; demo routes fail closed
+  when it is unset or missing and never read the application database.
 - Reset is a shell control. It dispatches `haven:demo-reset` on the parent window, posts the same
   message to both frames, removes `haven*` keys from local and session storage as a fallback, then
   reloads both frames. The data layer owns restoring the starting scenario.
