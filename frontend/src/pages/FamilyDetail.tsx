@@ -4,6 +4,7 @@ import { ArrowLeft, Pencil } from 'lucide-react'
 import { api, ApiError } from '../api'
 import type { Family, Plan } from '../api/types'
 import { useData } from '../data'
+import { isDemoMode } from '../demo/mode'
 import { cap, fullTime } from '../lib/format'
 import { SEV_TONE, errorMessage } from '../lib/ops'
 import OpsMap from '../components/OpsMap'
@@ -47,8 +48,18 @@ export default function FamilyDetail() {
             <h1>Family {family.id}</h1>
             <p>{family.adults} {family.adults === 1 ? 'adult' : 'adults'} and {family.children} {family.children === 1 ? 'child' : 'children'}{shelter ? `, assigned to ${shelter.name}` : ''}</p>
           </div>
-          <div className="actions"><button className="btn" onClick={() => setEditing(true)}><Pencil size={14} /> Edit profile</button></div>
+          <div className="actions">
+            <button
+              className="btn"
+              disabled={isDemoMode}
+              title={isDemoMode ? 'Household profile edits are disabled in the public demo.' : undefined}
+              onClick={() => setEditing(true)}
+            >
+              <Pencil size={14} /> Edit profile
+            </button>
+          </div>
         </div>
+        {isDemoMode && <p className="notice">Household profile edits are disabled in the public demo because shelter assignments are precomputed on the server.</p>}
 
         <div className="hx-family">
           <div style={{ display: 'grid', gap: 18 }}>

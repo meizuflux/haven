@@ -8,6 +8,8 @@ import type {
   Update,
 } from '../api/types'
 
+export type DemoReport = Report & { disaster_id?: string }
+
 /**
  * Visitor changes layered over the preseeded demo API. Only edits live here, so the store stays
  * small and reset simply deletes it. The existing `just demo-data` database remains the base read
@@ -20,7 +22,7 @@ export type DemoOverlay = {
   hurricane?: HurricaneStatus
   hurricane_update_id?: string | null
   updates?: Update[]
-  reports?: Record<string, Report>
+  reports?: Record<string, DemoReport>
   activity?: ActivityEntry[]
   families?: Record<string, Family>
   shelters?: Record<string, Shelter>

@@ -18,8 +18,23 @@ function LegacyDashboardRedirect() {
 }
 
 // In development the Vite fallback serves this document for /resident too. In production the resident
-// build owns that path; this message only appears when the build is not mounted.
+// build owns that path; if a static host serves the root SPA for /resident without a trailing slash,
+// normalize to /resident/ once before falling back to the missing-build message.
 function ResidentBuildMissing() {
+  const location = useLocation()
+  const needsSlash = location.pathname === '/resident'
+  useEffect(() => {
+    if (needsSlash) {
+      window.location.replace(`/resident/${location.search}${location.hash}`)
+    }
+  }, [needsSlash, location.search, location.hash])
+  if (needsSlash) {
+    return (
+      <div className="lp-redirect" role="status">
+        Opening the resident app…
+      </div>
+    )
+  }
   return (
     <div className="lp-redirect">
       <div className="lp-missing">

@@ -11,18 +11,26 @@ import type {
   Update,
   UpdateInput,
 } from '../api/types'
-import { DEMO_OVERLAY_VERSION, type DemoOverlay } from './types'
+import { DEMO_OVERLAY_VERSION, type DemoOverlay, type DemoReport } from './types'
 
 export function emptyOverlay(): DemoOverlay {
   return { version: DEMO_OVERLAY_VERSION }
 }
 
-function mergeById<T extends { id: string }>(items: T[], overrides: Record<string, T> | undefined): T[] {
+function mergeById<T extends { id: string; disaster_id?: string }>(
+  items: T[],
+  overrides: Record<string, T> | undefined,
+  disasterId?: string,
+): T[] {
   if (!overrides) return items
+  const matchesDisaster = (item: T) => !disasterId || !item.disaster_id || item.disaster_id === disasterId
   const known = new Set(items.map((item) => item.id))
-  const next = items.map((item) => overrides[item.id] ?? item)
+  const next = items.map((item) => {
+    const override = overrides[item.id]
+    return override && matchesDisaster(override) ? override : item
+  })
   for (const [id, item] of Object.entries(overrides)) {
-    if (!known.has(id)) next.push(item)
+    if (!known.has(id) && matchesDisaster(item)) next.push(item)
   }
   return next
 }
@@ -36,31 +44,55 @@ export function cloneOverlay(overlay: DemoOverlay): DemoOverlay {
   return structuredClone(overlay)
 }
 
-export function applyFamilies(base: Family[] | undefined, overlay: DemoOverlay): Family[] | undefined {
-  return base ? mergeById(base, overlay.families) : base
+export function applyFamilies(
+  base: Family[] | undefined,
+  overlay: DemoOverlay,
+  disasterId?: string,
+): Family[] | undefined {
+  if (!base || !overlay.families) return base
+  return base.map((family) => {
+    const override = overlay.families?.[family.id]
+    return override && (!disasterId || override.disaster_id === disasterId) ? override : family
+  })
 }
 
-export function applyShelters(base: Shelter[] | undefined, overlay: DemoOverlay): Shelter[] | undefined {
-  return base ? mergeById(base, overlay.shelters) : base
+export function applyShelters(
+  base: Shelter[] | undefined,
+  overlay: DemoOverlay,
+  disasterId?: string,
+): Shelter[] | undefined {
+  return base ? mergeById(base, overlay.shelters, disasterId) : base
 }
 
-export function applyPlans(base: Plan[] | undefined, overlay: DemoOverlay): Plan[] | undefined {
+export function applyPlans(
+  base: Plan[] | undefined,
+  overlay: DemoOverlay,
+  disasterId?: string,
+): Plan[] | undefined {
   if (!base) return base
-  return base.map((plan) => overlay.plans?.[plan.family_id] ?? plan)
+  return base.map((plan) => {
+    const override = overlay.plans?.[plan.family_id]
+    return override && (!disasterId || override.disaster_id === disasterId) ? override : plan
+  })
 }
 
-export function applyUpdates(base: Update[], overlay: DemoOverlay): Update[] {
-  const local = overlay.updates ?? []
+export function applyUpdates(base: Update[], overlay: DemoOverlay, disasterId?: string): Update[] {
+  const local = (overlay.updates ?? []).filter((update) => !disasterId || update.disaster_id === disasterId)
   const ids = new Set(base.map((update) => update.id))
   return [...local.filter((update) => !ids.has(update.id)), ...base]
 }
 
-export function applyReports(base: Report[], overlay: DemoOverlay): Report[] {
-  return mergeById(base, overlay.reports)
+export function applyReports(base: Report[], overlay: DemoOverlay, disasterId?: string): Report[] {
+  return mergeById<DemoReport>(base, overlay.reports, disasterId)
 }
 
-export function applyActivity(base: ActivityEntry[], overlay: DemoOverlay): ActivityEntry[] {
-  return [...(overlay.activity ?? []), ...base]
+export function applyActivity(
+  base: ActivityEntry[],
+  overlay: DemoOverlay,
+  disasterId?: string,
+): ActivityEntry[] {
+  const local = (overlay.activity ?? []).filter((entry) => !disasterId || entry.disaster_id === disasterId)
+  return [...local, ...base]
 }
 
 const now = () => new Date().toISOString()
@@ -133,8 +165,13 @@ export function resetEvacuation(overlay: DemoOverlay): DemoOverlay {
   return next
 }
 
-export function publishUpdate(overlay: DemoOverlay, input: UpdateInput & { disaster_id: string }): { overlay: DemoOverlay; update: Update } {
+export function publishUpdate(
+  overlay: DemoOverlay,
+  input: UpdateInput & { disaster_id: string },
+  shelterName?: string,
+): { overlay: DemoOverlay; update: Update } {
   const at = now()
+  const target = input.target ?? { type: 'all' }
   const update: Update = {
     id: unique('update_demo', at),
     disaster_id: input.disaster_id,
@@ -142,12 +179,16 @@ export function publishUpdate(overlay: DemoOverlay, input: UpdateInput & { disas
     message: input.message,
     severity: input.severity,
     published_at: at,
-    target: input.target ?? { type: 'all' },
+    target,
   }
+  const audience =
+    target.type === 'shelter'
+      ? `families assigned to ${shelterName || target.shelter_id}`
+      : 'all families'
   const next = cloneOverlay(overlay)
   next.updates = [update, ...(overlay.updates ?? [])]
   next.activity = [
-    activity(input.disaster_id, 'update_published', `Broadcast sent to all families: ${update.title}`, { kind: 'update', id: update.id }, at),
+    activity(input.disaster_id, 'update_published', `Broadcast sent to ${audience}: ${update.title}`, { kind: 'update', id: update.id }, at),
     ...(overlay.activity ?? []),
   ]
   return { overlay: next, update }
@@ -238,13 +279,13 @@ export function regeneratePlan(overlay: DemoOverlay, existing: Plan): Plan {
   return plan
 }
 
-export function patchReport(overlay: DemoOverlay, current: Report, status: Report['status']): Report {
-  const report: Report = { ...current, status }
+export function patchReport(overlay: DemoOverlay, current: DemoReport, status: Report['status']): DemoReport {
+  const report: DemoReport = { ...current, status }
   overlay.reports = { ...(overlay.reports ?? {}), [report.id]: report }
   return report
 }
 
-export function addReport(overlay: DemoOverlay, report: Report): Report {
+export function addReport(overlay: DemoOverlay, report: DemoReport): DemoReport {
   overlay.reports = { ...(overlay.reports ?? {}), [report.id]: report }
   return report
 }

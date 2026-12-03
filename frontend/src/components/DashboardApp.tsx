@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 import { useAuth } from '../auth'
 import { DataProvider } from '../data'
+import { isDemoMode } from '../demo/mode'
 import Login from './Login'
 import Layout from './Layout'
 import CommandCenter from '../pages/CommandCenter'
@@ -19,7 +20,7 @@ import EvacuationPreview from '../pages/EvacuationPreview'
 export default function DashboardApp() {
   const { user } = useAuth()
   useEffect(() => {
-    document.title = 'Haven Operations — Demo dashboard'
+    document.title = isDemoMode ? 'Haven Operations — Demo dashboard' : 'Haven Operations - Hurricane evacuation'
   }, [])
   if (!user) return <Login />
   return (

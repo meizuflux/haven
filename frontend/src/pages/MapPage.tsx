@@ -3,6 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { Plus, Search } from 'lucide-react'
 import type { MapLayers, Shelter, ShelterInput } from '../api/types'
 import { useData } from '../data'
+import { isDemoMode } from '../demo/mode'
 import { RESOURCE_KEYS, emptyShelter } from '../lib/constants'
 import { cap, timeAgo } from '../lib/format'
 import { LEVEL_TEXT, capabilityTags, occupancy, shelterLevel } from '../lib/ops'
@@ -127,8 +128,16 @@ export default function MapPage() {
             <div className="hx-list-head">
               <div className="r">
                 <h2>Shelters <span className="muted" style={{ fontWeight: 400 }}>{d.shelters.length}</span></h2>
-                <button className="btn btn-primary btn-sm" onClick={() => openForm(null)} disabled={!d.disasterId}><Plus size={14} /> Add shelter</button>
+                <button
+                  className="btn btn-primary btn-sm"
+                  onClick={() => openForm(null)}
+                  disabled={isDemoMode || !d.disasterId}
+                  title={isDemoMode ? 'Adding shelters is disabled in the public demo.' : undefined}
+                >
+                  <Plus size={14} /> Add shelter
+                </button>
               </div>
+              {isDemoMode && <p className="small muted">Shelter edits are disabled in the public demo because assignments and previews are precomputed on the server.</p>}
               <label className="hx-search"><Search size={15} /><input type="search" placeholder="Search by name or address" value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Search shelters" /></label>
               <div className="chips" role="group" aria-label="Filter shelters">
                 {FILTER_KEYS.map((k) => <button key={k} className="chip" aria-pressed={active.includes(k)} onClick={() => toggle(k)}>{FILTERS[k].label}</button>)}
@@ -155,7 +164,14 @@ export default function MapPage() {
                       <span>Updated {timeAgo(s.updated_at)}</span>
                       <span style={{ display: 'flex', gap: 6 }}>
                         <Link className="btn btn-ghost btn-sm" to={`/comms/broadcasts?to=${encodeURIComponent(s.id)}`}>Message</Link>
-                        <button className="btn btn-sm" onClick={() => openForm(s)}>Edit</button>
+                        <button
+                          className="btn btn-sm"
+                          disabled={isDemoMode}
+                          title={isDemoMode ? 'Editing shelters is disabled in the public demo.' : undefined}
+                          onClick={() => openForm(s)}
+                        >
+                          Edit
+                        </button>
                       </span>
                     </div>
                   </li>

@@ -148,9 +148,9 @@ export const demoActions = {
     })
   },
 
-  publish(input: Parameters<typeof publishUpdate>[1]) {
+  publish(input: Parameters<typeof publishUpdate>[1], shelterName?: string) {
     return mutateDemo((draft) => {
-      const result = publishUpdate(draft, input)
+      const result = publishUpdate(draft, input, shelterName)
       Object.assign(draft, result.overlay)
       return result.update
     })

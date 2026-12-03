@@ -50,6 +50,14 @@ function notFound(what: string): never {
   throw new ApiError(404, 'not_found', `${what} is not in the seeded demo.`)
 }
 
+function demoReadOnly(what: string): never {
+  throw new ApiError(
+    403,
+    'demo_read_only',
+    `${what} disabled in the public demo because shelter assignments and previews are precomputed on the server.`,
+  )
+}
+
 async function allPlans(disasterId: string): Promise<Plan[]> {
   const plans: Plan[] = []
   let offset = 0
@@ -82,7 +90,7 @@ export const demoApi = {
       'GET',
       `/demo/disasters/${e(disasterId)}/families?limit=${limit}&offset=${offset}`,
     )
-    return { ...page, families: applyFamilies(page.families, demoOverlay()) ?? page.families }
+    return { ...page, families: applyFamilies(page.families, demoOverlay(), disasterId) ?? page.families }
   },
 
   getFamily: async (id: string): Promise<Family> => {
@@ -91,17 +99,15 @@ export const demoApi = {
       ?? request<Family>('GET', `/demo/families/${e(id)}`)
   },
 
-  updateFamily: async (id: string, patch: FamilyPatch): Promise<Family> => {
-    const current = await demoApi.getFamily(id)
-    return demoActions.updateFamily(id, current, patch)
-  },
+  updateFamily: async (_id: string, _patch: FamilyPatch): Promise<Family> =>
+    demoReadOnly('Household profile editing is'),
 
   listPlans: async (disasterId: string, limit = 1000, offset = 0): Promise<PlanPage> => {
     const page = await request<PlanPage>(
       'GET',
       `/demo/disasters/${e(disasterId)}/plans?limit=${limit}&offset=${offset}`,
     )
-    return { ...page, plans: applyPlans(page.plans, demoOverlay()) ?? page.plans }
+    return { ...page, plans: applyPlans(page.plans, demoOverlay(), disasterId) ?? page.plans }
   },
 
   getPlan: async (id: string): Promise<Plan | null> => {
@@ -115,36 +121,29 @@ export const demoApi = {
     }
   },
 
-  generatePlan: async (id: string): Promise<Plan> => {
-    const current = await demoApi.getPlan(id)
-    return current ? demoActions.regeneratePlan(current) : notFound(`A plan for ${id}`)
-  },
+  generatePlan: async (_id: string): Promise<Plan> =>
+    demoReadOnly('Plan recomputation is'),
 
   listShelters: async (disasterId: string): Promise<Shelter[]> => {
     const data = await request<{ shelters: Shelter[] }>(
       'GET',
       `/demo/disasters/${e(disasterId)}/shelters`,
     )
-    return applyShelters(data.shelters, demoOverlay()) ?? data.shelters
+    return applyShelters(data.shelters, demoOverlay(), disasterId) ?? data.shelters
   },
 
-  createShelter: async (shelter: ShelterInput): Promise<Shelter> => demoActions.createShelter(shelter),
+  createShelter: async (_shelter: ShelterInput): Promise<Shelter> =>
+    demoReadOnly('Adding shelters is'),
 
-  updateShelter: async (id: string, patch: ShelterPatch): Promise<Shelter> => {
-    const disasters = await demoApi.listDisasters()
-    for (const disaster of disasters) {
-      const current = (await demoApi.listShelters(disaster.id)).find((shelter) => shelter.id === id)
-      if (current) return demoActions.updateShelter(id, current, patch)
-    }
-    return notFound(`Shelter ${id}`)
-  },
+  updateShelter: async (_id: string, _patch: ShelterPatch): Promise<Shelter> =>
+    demoReadOnly('Editing shelters is'),
 
   listUpdates: async (disasterId: string): Promise<Update[]> => {
     const data = await request<{ updates: Update[] }>(
       'GET',
       `/demo/disasters/${e(disasterId)}/updates`,
     )
-    return applyUpdates(data.updates, demoOverlay())
+    return applyUpdates(data.updates, demoOverlay(), disasterId)
   },
 
   previewUpdate: async (disasterId: string, body: { target: UpdateInput['target'] }) => {
@@ -153,19 +152,26 @@ export const demoApi = {
     return { recipient_count: recipientCount(page.total, plans, body.target) }
   },
 
-  publishUpdate: async (disasterId: string, update: UpdateInput): Promise<Update> =>
-    demoActions.publish({ ...update, disaster_id: disasterId }),
+  publishUpdate: async (disasterId: string, update: UpdateInput): Promise<Update> => {
+    let shelterName: string | undefined
+    if (update.target?.type === 'shelter') {
+      const shelters = await demoApi.listShelters(disasterId)
+      const shelter = shelters.find((item) => item.id === update.target?.shelter_id)
+      shelterName = shelter?.name
+    }
+    return demoActions.publish({ ...update, disaster_id: disasterId }, shelterName)
+  },
 
   listReports: async (disasterId: string): Promise<Report[]> => {
     const data = await request<{ reports: Report[] }>('GET', `/demo/disasters/${e(disasterId)}/reports`)
-    return applyReports(data.reports, demoOverlay())
+    return applyReports(data.reports, demoOverlay(), disasterId)
   },
 
   updateReport: async (id: string, patch: { status: Report['status'] }): Promise<Report> => {
     const disasters = await demoApi.listDisasters()
     for (const disaster of disasters) {
       const current = (await demoApi.listReports(disaster.id)).find((report) => report.id === id)
-      if (current) return demoActions.updateReport(current, patch.status)
+      if (current) return demoActions.updateReport({ ...current, disaster_id: disaster.id }, patch.status)
     }
     return notFound(`Report ${id}`)
   },
@@ -175,7 +181,7 @@ export const demoApi = {
       'GET',
       `/demo/disasters/${e(disasterId)}/activity?limit=50`,
     )
-    return applyActivity(data.activity, demoOverlay()).slice(0, 50)
+    return applyActivity(data.activity, demoOverlay(), disasterId).slice(0, 50)
   },
 
   listAlerts: (disasterId: string): Promise<AlertPage> =>
@@ -183,12 +189,13 @@ export const demoApi = {
 
   getHurricane: async (disasterId: string): Promise<HurricaneStatus> => {
     const overlay = demoOverlay()
-    return overlay.hurricane
-      ?? request<HurricaneStatus>('GET', `/demo/disasters/${e(disasterId)}/hurricane`)
+    if (overlay.hurricane?.disaster_id === disasterId) return overlay.hurricane
+    return request<HurricaneStatus>('GET', `/demo/disasters/${e(disasterId)}/hurricane`)
   },
 
   initiateHurricane: async (disasterId: string, body: { name?: string; category?: number } = {}): Promise<HurricaneStatus> => {
-    if (demoOverlay().hurricane?.phase === 'active') {
+    const overlay = demoOverlay()
+    if (overlay.hurricane?.disaster_id === disasterId && overlay.hurricane?.phase === 'active') {
       throw new ApiError(409, 'hurricane_already_active', 'A hurricane is already active.')
     }
     const disasters = await demoApi.listDisasters()
@@ -205,7 +212,7 @@ export const demoApi = {
   },
 
   resetHurricane: async (disasterId: string): Promise<HurricaneStatus> => {
-    const status = demoActions.resetHurricane()
+    const status = demoOverlay().hurricane?.disaster_id === disasterId ? demoActions.resetHurricane() : undefined
     return status ?? {
       disaster_id: disasterId,
       phase: 'peace',
