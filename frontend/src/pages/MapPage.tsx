@@ -69,6 +69,11 @@ export default function MapPage() {
         setFocus([s.location.latitude, s.location.longitude])
         if (params.get('edit')) openForm(s)
         setParams({}, { replace: true })
+        requestAnimationFrame(() => {
+          const row = document.getElementById(`hx-sh-${sid}`)
+          row?.querySelector<HTMLButtonElement>('button.main')?.focus({ preventScroll: true })
+          row?.scrollIntoView({ block: 'nearest' })
+        })
       }
     } else if (rid) {
       const r = d.reports.find((x) => x.id === rid)
@@ -127,7 +132,10 @@ export default function MapPage() {
           <>
             <div className="hx-list-head">
               <div className="r">
-                <h2>Shelters <span className="muted" style={{ fontWeight: 400 }}>{d.shelters.length}</span></h2>
+                <div>
+                  <h2>Shelters <span className="muted" style={{ fontWeight: 400 }}>{d.shelters.length}</span></h2>
+                  {selectedId && <p className="small muted">Selected: {d.shelters.find((s) => s.id === selectedId)?.name ?? selectedId}</p>}
+                </div>
                 <button
                   className="btn btn-primary btn-sm"
                   onClick={() => openForm(null)}

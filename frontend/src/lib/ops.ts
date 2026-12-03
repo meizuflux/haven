@@ -100,3 +100,14 @@ export async function loadAllFamilies(client: LiveApi, disasterId: string): Prom
 }
 
 export const errorMessage = (e: unknown) => (e instanceof Error ? e.message : 'Unknown error')
+
+/** Post a one-off message to the shell's persistent polite live region. */
+export function announce(message: string) {
+  const region = document.getElementById('hx-live')
+  if (!region) return
+  // Clearing first lets the same message be announced again after a repeat action.
+  region.textContent = ''
+  requestAnimationFrame(() => {
+    region.textContent = message
+  })
+}

@@ -45,7 +45,7 @@ export default function FamilyDetail() {
       {!family ? !error && <Empty>Loading family…</Empty> : <>
         <div className="hx-head">
           <div>
-            <h1>Family {family.id}</h1>
+            <h1 tabIndex={-1}>Family {family.id}</h1>
             <p>{family.adults} {family.adults === 1 ? 'adult' : 'adults'} and {family.children} {family.children === 1 ? 'child' : 'children'}{shelter ? `, assigned to ${shelter.name}` : ''}</p>
           </div>
           <div className="actions">
