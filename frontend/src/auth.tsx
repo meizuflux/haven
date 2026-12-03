@@ -1,14 +1,21 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
-import { api, setToken, ApiError } from './api'
+import { api, ApiError, setToken } from './api'
 import type { Session, User } from './api/types'
+import { isDemoMode } from './demo/mode'
+import { resetDemo } from './demo/store'
 
 type AuthContextValue = {
   user: User | null
+  ready: boolean
+  error: string | null
   login: (email: string, password: string) => Promise<void>
   logout: () => Promise<void>
   expire: () => void
+  /** Restore this browser profile to the starting scenario in demo mode. */
+  resetDemo: () => Promise<void>
 }
 
+const DEMO_OPERATOR: User = { id: 'demo-operator', role: 'operator', family_id: null }
 const AuthContext = createContext<AuthContextValue | null>(null)
 const KEY = 'haven-operator-session'
 
@@ -21,7 +28,7 @@ function readSession(): Session | null {
   }
 }
 
-export function AuthProvider({ children }: { children: ReactNode }) {
+function LiveAuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(() => {
     const s = readSession()
     if (s && new Date(s.expires_at) > new Date()) {
@@ -76,10 +83,46 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [clear])
 
   return (
-    <AuthContext.Provider value={{ user: session?.user ?? null, login, logout, expire: clear }}>
+    <AuthContext.Provider
+      value={{
+        user: session?.user ?? null,
+        ready: true,
+        error: null,
+        login,
+        logout,
+        expire: clear,
+        resetDemo: async () => {},
+      }}
+    >
       {children}
     </AuthContext.Provider>
   )
+}
+
+function DemoAuthProvider({ children }: { children: ReactNode }) {
+  const reset = useCallback(async () => {
+    resetDemo()
+  }, [])
+
+  return (
+    <AuthContext.Provider
+      value={{
+        user: DEMO_OPERATOR,
+        ready: true,
+        error: null,
+        login: async () => {},
+        logout: reset,
+        expire: () => {},
+        resetDemo: reset,
+      }}
+    >
+      {children}
+    </AuthContext.Provider>
+  )
+}
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  return isDemoMode ? <DemoAuthProvider>{children}</DemoAuthProvider> : <LiveAuthProvider>{children}</LiveAuthProvider>
 }
 
 export const useAuth = () => {

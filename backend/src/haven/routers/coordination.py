@@ -54,24 +54,28 @@ async def list_plans(
     offset: Annotated[int, QueryParameter(ge=0)] = 0,
 ) -> PlanPage:
     async with connect() as connection:
-        await require_disaster(connection, disaster_id)
-        rows = await (
+        return await plans_for(connection, disaster_id, limit, offset)
+
+
+async def plans_for(connection, disaster_id: str, limit: int = 100, offset: int = 0) -> PlanPage:
+    await require_disaster(connection, disaster_id)
+    rows = await (
+        await connection.execute(
+            "SELECT p.plan_json FROM families f JOIN plans p ON p.family_id = f.id "
+            "AND p.version = (SELECT MAX(p2.version) FROM plans p2 WHERE p2.family_id = f.id) "
+            "WHERE f.disaster_id = ? ORDER BY f.created_at, f.id LIMIT ? OFFSET ?",
+            (disaster_id, limit, offset),
+        )
+    ).fetchall()
+    total = (
+        await (
             await connection.execute(
-                "SELECT p.plan_json FROM families f JOIN plans p ON p.family_id = f.id "
-                "AND p.version = (SELECT MAX(p2.version) FROM plans p2 WHERE p2.family_id = f.id) "
-                "WHERE f.disaster_id = ? ORDER BY f.created_at, f.id LIMIT ? OFFSET ?",
-                (disaster_id, limit, offset),
+                "SELECT count(*) FROM families f WHERE f.disaster_id = ? AND EXISTS "
+                "(SELECT 1 FROM plans p WHERE p.family_id = f.id)",
+                (disaster_id,),
             )
-        ).fetchall()
-        total = (
-            await (
-                await connection.execute(
-                    "SELECT count(*) FROM families f WHERE f.disaster_id = ? AND EXISTS "
-                    "(SELECT 1 FROM plans p WHERE p.family_id = f.id)",
-                    (disaster_id,),
-                )
-            ).fetchone()
-        )[0]
+        ).fetchone()
+    )[0]
     return {
         "plans": [public_plan(json.loads(row[0])) for row in rows],
         "total": total,
@@ -245,14 +249,18 @@ async def create_report(
 )
 async def list_reports(disaster_id: FromPath[str]) -> ReportList:
     async with connect() as connection:
-        await require_disaster(connection, disaster_id)
-        cursor = await connection.execute(
-            f"SELECT {projection(tuple(f'r.{column}' for column in REPORT_COLUMNS))} "
-            "FROM reports r JOIN families f ON f.id = r.family_id "
-            "WHERE f.disaster_id = ? ORDER BY r.created_at DESC, r.id",
-            (disaster_id,),
-        )
-        return {"reports": [report_from_row(row) async for row in cursor]}
+        return await reports_for(connection, disaster_id)
+
+
+async def reports_for(connection, disaster_id: str) -> ReportList:
+    await require_disaster(connection, disaster_id)
+    cursor = await connection.execute(
+        f"SELECT {projection(tuple(f'r.{column}' for column in REPORT_COLUMNS))} "
+        "FROM reports r JOIN families f ON f.id = r.family_id "
+        "WHERE f.disaster_id = ? ORDER BY r.created_at DESC, r.id",
+        (disaster_id,),
+    )
+    return {"reports": [report_from_row(row) async for row in cursor]}
 
 
 REPORT_STATUS_EVENTS = {

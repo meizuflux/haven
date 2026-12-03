@@ -31,12 +31,17 @@ export const planSchema = z.object({
   alerts: z.array(z.object({ code: z.string(), severity: z.enum(['warning', 'critical']), message: z.string() })),
   capacity_reserved: z.boolean(), version: z.number().int(), updated_at: z.string(),
 });
+export const broadcastTargetSchema = z.union([
+  z.object({ type: z.literal('all'), shelter_id: z.null().optional() }),
+  z.object({ type: z.literal('shelter'), shelter_id: z.string() }),
+]);
 export const updateSchema = z.object({
   id: z.string(), disaster_id: z.string(), title: z.string(), message: z.string(),
   severity: z.enum(['info', 'warning', 'critical']), published_at: z.string(),
+  target: broadcastTargetSchema.nullable().optional(),
 });
 export const disasterSchema = z.object({ id: z.string(), type: z.string(), name: z.string(), status: z.string(), affected_area: z.string(), updated_at: z.string() });
-export const hurricaneSchema = z.object({ phase: z.enum(['peace', 'active']), started_at: z.string().nullable() });
+export const hurricaneSchema = z.object({ disaster_id: z.string().optional(), phase: z.enum(['peace', 'active']), started_at: z.string().nullable() });
 export type ApiHurricane = z.infer<typeof hurricaneSchema>;
 
 export type ApiFamily = z.infer<typeof familySchema>;

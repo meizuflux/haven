@@ -4,6 +4,7 @@ import { RefreshCw } from 'lucide-react'
 import { api } from '../api'
 import type { FamilyPage, PlanPage } from '../api/types'
 import { useData } from '../data'
+import { isDemoMode } from '../demo/mode'
 import { timeAgo } from '../lib/format'
 import { errorMessage } from '../lib/ops'
 import { Empty, Head } from '../components/ui'
@@ -64,8 +65,16 @@ export default function Families() {
   return (
     <div className="hx-page">
       <Head title="Families" sub="Households in this hurricane and the shelter each one is assigned to. Profile and shelter changes recompute plans automatically.">
-        <button className="btn btn-primary" disabled={!page?.families.length || busy} onClick={recompute}><RefreshCw size={14} /> {busy ? 'Recomputing…' : 'Recompute all plans'}</button>
+        <button
+          className="btn btn-primary"
+          disabled={isDemoMode || !page?.families.length || busy}
+          title={isDemoMode ? 'Plan recomputation is disabled in the public demo.' : undefined}
+          onClick={recompute}
+        >
+          <RefreshCw size={14} /> {busy ? 'Recomputing…' : 'Recompute all plans'}
+        </button>
       </Head>
+      {isDemoMode && <p className="notice">Plan recomputation is disabled in the public demo because shelter assignments are precomputed on the server.</p>}
       {notice && <p className="notice notice-ok" role="status">{notice}</p>}
       {error && <p className="notice notice-error" role="alert">{error}</p>}
       {planError && <p className="notice notice-error" role="alert">Plans could not be loaded: {planError}</p>}

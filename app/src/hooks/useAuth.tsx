@@ -1,6 +1,9 @@
-﻿// Family account session: restores a saved token, signs in or registers, and signs out.
+﻿﻿// Family account session: restores a saved token, signs in or registers, and signs out.
+// Only explicit web demo builds (EXPO_PUBLIC_DEMO_MODE=1) enter as the anonymous demo household.
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { z } from 'zod';
+import { isDemoMode } from '../demo/mode';
+import { DEMO_RESIDENT_ID, resetDemo } from '../demo/store';
 import { http } from '../services/api/client';
 import { session } from '../services/api/session';
 
@@ -12,13 +15,19 @@ interface Auth {
   user: User | null;
   ready: boolean;
   error: string;
+  isDemo: boolean;
   authenticate: (email: string, password: string, register: boolean) => Promise<void>;
   signOut: () => Promise<void>;
+  resetDemo: () => Promise<void>;
 }
 
-const AuthContext = createContext<Auth>({ user: null, ready: false, error: '', authenticate: async () => {}, signOut: async () => {} });
+const DEMO_RESIDENT: User = { id: 'demo-resident', role: 'family', family_id: DEMO_RESIDENT_ID };
+const AuthContext = createContext<Auth>({
+  user: null, ready: false, error: '', isDemo: false,
+  authenticate: async () => {}, signOut: async () => {}, resetDemo: async () => {},
+});
 
-export function AuthProvider({ children }: { children: React.ReactNode }) {
+function LiveAuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState('');
@@ -57,7 +66,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     finally { await session.setToken(null); setUser(null); }
   }
 
-  return <AuthContext.Provider value={{ user, ready, error, authenticate, signOut }}>{children}</AuthContext.Provider>;
+  return (
+    <AuthContext.Provider value={{ user, ready, error, isDemo: false, authenticate, signOut, resetDemo: async () => {} }}>
+      {children}
+    </AuthContext.Provider>
+  );
+}
+
+function DemoAuthProvider({ children }: { children: React.ReactNode }) {
+  // Public demo reads need no bearer token; drop any token left by an earlier live-API build.
+  useEffect(() => { void session.setToken(null); }, []);
+
+  async function reset() {
+    resetDemo();
+  }
+
+  return (
+    <AuthContext.Provider
+      value={{ user: DEMO_RESIDENT, ready: true, error: '', isDemo: true, authenticate: reset, signOut: reset, resetDemo: reset }}
+    >
+      {children}
+    </AuthContext.Provider>
+  );
+}
+
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  return isDemoMode ? <DemoAuthProvider>{children}</DemoAuthProvider> : <LiveAuthProvider>{children}</LiveAuthProvider>;
 }
 
 export const useAuth = () => useContext(AuthContext);

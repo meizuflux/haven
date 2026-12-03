@@ -98,6 +98,18 @@ CREATE TABLE IF NOT EXISTS broadcast_targets (
         );
         """,
     ),
+    (
+        5,
+        """
+        -- Written only by the disposable demo seed. Public demo reads require this marker
+        -- so a normal application database cannot be exposed by pointing DEMO_DATABASE_PATH at it.
+        CREATE TABLE IF NOT EXISTS demo_seed (
+            disaster_id TEXT PRIMARY KEY REFERENCES disasters(id) ON DELETE CASCADE,
+            seed_version INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        """,
+    ),
 )
 
 

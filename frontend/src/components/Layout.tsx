@@ -6,6 +6,7 @@ import {
 } from 'lucide-react'
 import { useAuth } from '../auth'
 import { useData } from '../data'
+import { isDemoMode } from '../demo/mode'
 import { DISASTER_TYPES } from '../lib/constants'
 import { cap, timeAgo } from '../lib/format'
 import { isOpenHelp } from '../lib/ops'
@@ -67,9 +68,11 @@ export default function Layout() {
         <div className="hx-rail-foot">
           <div className="who">
             <span className="avatar" aria-hidden="true">{role.slice(0, 2).toUpperCase()}</span>
-            <div><b>{cap(role)}</b>Signed in</div>
+            <div><b>{isDemoMode ? 'Demo operator' : cap(role)}</b>{isDemoMode ? 'Anonymous demo' : 'Signed in'}</div>
           </div>
-          <button className="btn btn-sm btn-block" onClick={logout}><LogOut size={13} /> Sign out</button>
+          <button className="btn btn-sm btn-block" onClick={logout}>
+            {isDemoMode ? <><RotateCcw size={13} /> Reset demo</> : <><LogOut size={13} /> Sign out</>}
+          </button>
         </div>
       </aside>
 

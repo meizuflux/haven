@@ -1,10 +1,12 @@
 # Haven mobile app
 
-React Native / Expo SDK 54 app for households in an emergency. It answers three questions: where to go, why it fits the household, and what to do next. It talks to the Haven API in `backend/`.
+React Native / Expo SDK 54 app for households in an emergency. It answers three questions: where to go, why it fits the household, and what to do next. Live authenticated accounts and native offline persistence are the default; explicit web demo builds (`EXPO_PUBLIC_DEMO_MODE=1`) read the public `/api/demo/...` views with a browser-owned overlay.
 
 ## Run it
 
-Start the backend first. See [`backend/README.md`](../backend/README.md); the API listens on `http://127.0.0.1:8000`.
+For live authenticated mode (web or mobile), start the backend with `cd ../backend && just demo-data && just dev`.
+See [`backend/README.md`](../backend/README.md); the API listens on
+`http://127.0.0.1:8000`.
 
 ```sh
 cd app
@@ -12,10 +14,11 @@ npm install
 npm start          # Expo dev server on http://localhost:8081
 ```
 
-- Press `w` for the browser.
+- Press `w` for the browser, and sign in with `family@family.com` (`family`) or create an account.
 - Scan the QR code with Expo Go for a phone. On a phone, set `EXPO_PUBLIC_API_BASE_URL` in `.env` to your computer's LAN IP (see `.env.example`), then restart with `npx expo start --clear`.
 
-Sign in with a family account, or choose **Create an account**. An account without a household profile is asked to set one up first.
+For the anonymous public web demo, start the isolated demo backend (`cd ../backend && just demo-seed && just demo-dev`) and launch Expo web with `EXPO_PUBLIC_DEMO_MODE=1 npx expo start --web`.
+In web demo mode there is no sign-in: the app enters as the predefined demo household (`family_0062`), household edits are disabled to keep the precomputed shelter consistent, and **Reset demo** restores the starting scenario without changing the seeded database. On the deployed demo both builds share one origin and the `haven.demo.scenario.v1` browser store.
 
 ## What's in the app
 

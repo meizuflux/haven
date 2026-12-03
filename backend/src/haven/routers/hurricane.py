@@ -71,8 +71,12 @@ async def _read_status(connection: apsw.AsyncConnection, disaster_id: str) -> Hu
 )
 async def get_hurricane(disaster_id: FromPath[str]) -> HurricaneStatus:
     async with connect() as connection:
-        await require_disaster(connection, disaster_id)
-        return await _read_status(connection, disaster_id)
+        return await status_for(connection, disaster_id)
+
+
+async def status_for(connection, disaster_id: str) -> HurricaneStatus:
+    await require_disaster(connection, disaster_id)
+    return await _read_status(connection, disaster_id)
 
 
 @post(
@@ -248,38 +252,42 @@ async def reset_hurricane(disaster_id: FromPath[str]) -> HurricaneStatus:
 )
 async def evacuation_preview(disaster_id: FromPath[str]) -> EvacuationPreview:
     async with connect() as connection:
-        await require_disaster(connection, disaster_id)
-        family_rows = await (
+        return await preview_for(connection, disaster_id)
+
+
+async def preview_for(connection, disaster_id: str) -> EvacuationPreview:
+    await require_disaster(connection, disaster_id)
+    family_rows = await (
+        await connection.execute(
+            f"SELECT {projection(ALLOCATION_FAMILY_COLUMNS)} FROM families "
+            "WHERE disaster_id = ? ORDER BY created_at, id",
+            (disaster_id,),
+        )
+    ).fetchall()
+    shelter_rows = await (
+        await connection.execute(
+            f"SELECT {projection(ALLOCATION_SHELTER_COLUMNS)} FROM shelters "
+            "WHERE disaster_id = ? ORDER BY id",
+            (disaster_id,),
+        )
+    ).fetchall()
+    budgets = dict(
+        await (
             await connection.execute(
-                f"SELECT {projection(ALLOCATION_FAMILY_COLUMNS)} FROM families "
-                "WHERE disaster_id = ? ORDER BY created_at, id",
+                "SELECT b.shelter_id, b.allocation_budget FROM shelter_capacity_budgets b "
+                "JOIN shelters s ON s.id = b.shelter_id WHERE s.disaster_id = ?",
                 (disaster_id,),
             )
         ).fetchall()
-        shelter_rows = await (
+    )
+    assignments = dict(
+        await (
             await connection.execute(
-                f"SELECT {projection(ALLOCATION_SHELTER_COLUMNS)} FROM shelters "
-                "WHERE disaster_id = ? ORDER BY id",
+                "SELECT family_id, shelter_id FROM current_assignments WHERE disaster_id = ?",
                 (disaster_id,),
             )
         ).fetchall()
-        budgets = dict(
-            await (
-                await connection.execute(
-                    "SELECT b.shelter_id, b.allocation_budget FROM shelter_capacity_budgets b "
-                    "JOIN shelters s ON s.id = b.shelter_id WHERE s.disaster_id = ?",
-                    (disaster_id,),
-                )
-            ).fetchall()
-        )
-        assignments = dict(
-            await (
-                await connection.execute(
-                    "SELECT family_id, shelter_id FROM current_assignments WHERE disaster_id = ?",
-                    (disaster_id,),
-                )
-            ).fetchall()
-        )
+    )
     families = [allocation_family_from_row(row) for row in family_rows]
     shelters = []
     for row in shelter_rows:

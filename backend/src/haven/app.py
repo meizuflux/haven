@@ -18,6 +18,7 @@ from haven.routers.accounts import router as accounts_router
 from haven.routers.activity import router as activity_router
 from haven.routers.alerts import router as alerts_router
 from haven.routers.coordination import router as coordination_router
+from haven.routers.demo_read import router as demo_read_router
 from haven.routers.families import router as families_router
 from haven.routers.hurricane import router as hurricane_router
 from haven.routers.relief import router as relief_router
@@ -71,6 +72,7 @@ app = Litestar(
                 alerts_router,
                 activity_router,
                 hurricane_router,
+                demo_read_router,
             ],
         ),
     ],

@@ -99,21 +99,27 @@ async def list_families(
     offset: Annotated[int, QueryParameter(ge=0)] = 0,
 ) -> FamilyPage:
     async with connect() as connection:
-        await require_disaster(connection, disaster_id)
-        rows = await (
+        return await families_for(connection, disaster_id, limit, offset)
+
+
+async def families_for(
+    connection, disaster_id: str, limit: int = 100, offset: int = 0
+) -> FamilyPage:
+    await require_disaster(connection, disaster_id)
+    rows = await (
+        await connection.execute(
+            f"SELECT {projection(FAMILY_COLUMNS)} FROM families "
+            "WHERE disaster_id = ? ORDER BY created_at, id LIMIT ? OFFSET ?",
+            (disaster_id, limit, offset),
+        )
+    ).fetchall()
+    total = (
+        await (
             await connection.execute(
-                f"SELECT {projection(FAMILY_COLUMNS)} FROM families "
-                "WHERE disaster_id = ? ORDER BY created_at, id LIMIT ? OFFSET ?",
-                (disaster_id, limit, offset),
+                "SELECT count(*) FROM families WHERE disaster_id = ?", (disaster_id,)
             )
-        ).fetchall()
-        total = (
-            await (
-                await connection.execute(
-                    "SELECT count(*) FROM families WHERE disaster_id = ?", (disaster_id,)
-                )
-            ).fetchone()
-        )[0]
+        ).fetchone()
+    )[0]
     return {
         "families": [family_from_row(row) for row in rows],
         "total": total,

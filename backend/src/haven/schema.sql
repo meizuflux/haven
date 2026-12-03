@@ -130,3 +130,10 @@ CREATE TABLE IF NOT EXISTS hurricane_status (
     broadcast_update_id TEXT,
     updated_at TEXT NOT NULL
 );
+
+-- Written only by the disposable demo seed. Public demo reads require this marker.
+CREATE TABLE IF NOT EXISTS demo_seed (
+    disaster_id TEXT PRIMARY KEY REFERENCES disasters(id) ON DELETE CASCADE,
+    seed_version INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);

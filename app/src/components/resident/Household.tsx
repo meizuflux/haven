@@ -8,7 +8,7 @@ import { Icon } from './Icon';
 import { Action, Heading, InlineNotice, LinkButton, useDash } from './parts';
 import { Glyph, type GlyphName } from './visuals';
 
-export function HouseholdFit({ household, rec, onEdit, heading }: { household: Household; rec: Recommendation; onEdit: () => void; heading: string }) {
+export function HouseholdFit({ household, rec, onEdit, heading }: { household: Household; rec: Recommendation; onEdit?: () => void; heading: string }) {
   const { c, s } = useDash();
   const checks = rec.destination?.checks ?? [];
   const answer = (a: Answer) => (a === 'yes' ? 'Needed' : 'Not sure');
@@ -25,7 +25,7 @@ export function HouseholdFit({ household, rec, onEdit, heading }: { household: H
     <View style={s.section}>
       <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
         <Heading>{heading}</Heading>
-        <LinkButton title="Edit" icon="edit-2" onPress={onEdit} />
+        {onEdit && <LinkButton title="Edit" icon="edit-2" onPress={onEdit} />}
       </View>
       <View style={[s.panel, { paddingVertical: 0 }]} accessibilityRole="list">
         {tiles.map((tile, index) => {
@@ -128,7 +128,7 @@ export function NeedsFields({ draft, setDraft }: { draft: Household; setDraft: R
 }
 
 /** First-time household setup in a sheet. Answers are kept if saving fails. */
-export function SetupSheet({ visible, household, onSave, onSignOut, error }: { visible: boolean; household: Household; onSave: (h: Household) => void; onSignOut: () => void; error: string | null }) {
+export function SetupSheet({ visible, household, onSave, onSignOut, error, isDemo = false }: { visible: boolean; household: Household; onSave: (h: Household) => void; onSignOut: () => void; error: string | null; isDemo?: boolean }) {
   const { c, s } = useDash();
   const [draft, setDraft] = useState(household);
   useEffect(() => { if (visible) setDraft(household); }, [visible]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -146,7 +146,7 @@ export function SetupSheet({ visible, household, onSave, onSignOut, error }: { v
           </ScrollView>
           <View style={{ padding: 20, paddingTop: 12, gap: 4, borderTopWidth: 1, borderTopColor: c.border }}>
             <Action title="Create household" icon="check" onPress={() => onSave(draft)} />
-            <LinkButton title="Sign out" icon="log-out" tone="neutral" onPress={onSignOut} />
+            <LinkButton title={isDemo ? 'Reset demo' : 'Sign out'} icon={isDemo ? 'rotate-cw' : 'log-out'} tone="neutral" onPress={onSignOut} />
           </View>
         </View>
       </View>

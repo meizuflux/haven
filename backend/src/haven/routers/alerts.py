@@ -25,6 +25,11 @@ async def list_alerts(
     limit: Annotated[int, QueryParameter(ge=1, le=1000)] = 100,
     offset: Annotated[int, QueryParameter(ge=0)] = 0,
 ) -> AlertPage:
+    async with connect() as connection:
+        return await alerts_for(connection, disaster_id, limit, offset)
+
+
+async def alerts_for(connection, disaster_id: str, limit: int = 100, offset: int = 0) -> AlertPage:
     alerts = []
 
     def add(code, severity, message, updated_at, *, shelter_id=None, family_id=None, details=None):
@@ -42,8 +47,8 @@ async def list_alerts(
             }
         )
 
-    async with connect() as connection:
-        await connection.execute("BEGIN")
+    await connection.execute("BEGIN")
+    try:
         await require_disaster(connection, disaster_id)
         rows = await (
             await connection.execute(
@@ -135,6 +140,9 @@ async def list_alerts(
                     },
                 )
         await connection.execute("COMMIT")
+    except BaseException:
+        await connection.execute("ROLLBACK")
+        raise
 
     # Stable ties make repeated paginated requests deterministic on unchanged data.
     alerts.sort(key=lambda alert: alert["id"])

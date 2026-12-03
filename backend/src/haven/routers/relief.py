@@ -147,12 +147,16 @@ def validate_shelter(
 @get("/disasters", tags=["Disasters"], responses=errors(500), description="List active disasters.")
 async def list_disasters() -> DisasterList:
     async with connect() as connection:
-        rows = await (
-            await connection.execute(
-                f"SELECT {projection(DISASTER_COLUMNS)} FROM disasters "
-                "WHERE status = 'active' ORDER BY updated_at DESC, id"
-            )
-        ).fetchall()
+        return await disasters_for(connection)
+
+
+async def disasters_for(connection) -> DisasterList:
+    rows = await (
+        await connection.execute(
+            f"SELECT {projection(DISASTER_COLUMNS)} FROM disasters "
+            "WHERE status = 'active' ORDER BY updated_at DESC, id"
+        )
+    ).fetchall()
     return {"disasters": [disaster_from_row(row) for row in rows]}
 
 
@@ -164,14 +168,18 @@ async def list_disasters() -> DisasterList:
 )
 async def list_shelters(disaster_id: FromQuery[str]) -> ShelterList:
     async with connect() as connection:
-        await require_disaster(connection, disaster_id)
-        rows = await (
-            await connection.execute(
-                f"SELECT {projection(SHELTER_COLUMNS)} FROM shelters "
-                "WHERE disaster_id = ? ORDER BY name, id",
-                (disaster_id,),
-            )
-        ).fetchall()
+        return await shelters_for(connection, disaster_id)
+
+
+async def shelters_for(connection, disaster_id: str) -> ShelterList:
+    await require_disaster(connection, disaster_id)
+    rows = await (
+        await connection.execute(
+            f"SELECT {projection(SHELTER_COLUMNS)} FROM shelters "
+            "WHERE disaster_id = ? ORDER BY name, id",
+            (disaster_id,),
+        )
+    ).fetchall()
     return {"shelters": [shelter_from_row(row) for row in rows]}
 
 
@@ -388,28 +396,31 @@ async def update_shelter(
 async def list_updates(disaster_id: FromPath[str], request: Request) -> UpdateList:
     """Public updates are visible to everyone; targeted updates require a matching family."""
     async with connect() as connection:
-        await require_disaster(connection, disaster_id)
-        user = request.user
-        assigned_shelter = None
-        if isinstance(user, AuthenticatedUser) and user.role == "family":
-            assigned_shelter = await (
-                await connection.execute(
-                    "SELECT s.id FROM families f "
-                    "JOIN current_assignments a ON a.family_id = f.id "
-                    "JOIN shelters s ON s.id = a.shelter_id AND s.disaster_id = f.disaster_id "
-                    "WHERE f.owner_user_id = ? AND f.disaster_id = ?",
-                    (user.id, disaster_id),
-                )
-            ).fetchone()
-        columns = ", ".join("u." + name for name in UPDATE_COLUMNS)
-        rows = await (
+        return await updates_for(connection, disaster_id, request.user)
+
+
+async def updates_for(connection, disaster_id: str, user=None) -> UpdateList:
+    await require_disaster(connection, disaster_id)
+    assigned_shelter = None
+    if isinstance(user, AuthenticatedUser) and user.role == "family":
+        assigned_shelter = await (
             await connection.execute(
-                f"SELECT {columns}, t.target_json FROM disaster_updates u "
-                "LEFT JOIN broadcast_targets t ON t.update_id = u.id "
-                "WHERE u.disaster_id = ? ORDER BY u.published_at DESC, u.id",
-                (disaster_id,),
+                "SELECT s.id FROM families f "
+                "JOIN current_assignments a ON a.family_id = f.id "
+                "JOIN shelters s ON s.id = a.shelter_id AND s.disaster_id = f.disaster_id "
+                "WHERE f.owner_user_id = ? AND f.disaster_id = ?",
+                (user.id, disaster_id),
             )
-        ).fetchall()
+        ).fetchone()
+    columns = ", ".join("u." + name for name in UPDATE_COLUMNS)
+    rows = await (
+        await connection.execute(
+            f"SELECT {columns}, t.target_json FROM disaster_updates u "
+            "LEFT JOIN broadcast_targets t ON t.update_id = u.id "
+            "WHERE u.disaster_id = ? ORDER BY u.published_at DESC, u.id",
+            (disaster_id,),
+        )
+    ).fetchall()
     updates = []
     for row in rows:
         target = json.loads(row[-1]) if row[-1] else None
