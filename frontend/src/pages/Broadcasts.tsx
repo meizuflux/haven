@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { Send, Users } from 'lucide-react'
 import { api } from '../api'
@@ -31,15 +31,21 @@ export default function Broadcasts() {
   const [templateId, setTemplateId] = useState('')
   const [reach, setReach] = useState<number | null>(null)
   const [reachError, setReachError] = useState(false)
+  const compose = useRef<HTMLFormElement>(null)
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setF((x) => ({ ...x, [k]: v }))
   const target = f.target
 
-  // ?to=<shelter id> preselects families assigned to that shelter.
+  // ?to=<shelter id> preselects families assigned to that shelter and brings the
+  // composer start into view so the handoff does not depend on the shell scroll.
   useEffect(() => {
     const to = params.get('to')
     if (to && d.shelters.some((s) => s.id === to)) {
       setF((x) => ({ ...x, target: { type: 'shelter', shelter_id: to } }))
       setParams({}, { replace: true })
+      requestAnimationFrame(() => {
+        compose.current?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+        document.getElementById('hx-compose-title')?.focus({ preventScroll: true })
+      })
     }
   }, [params, d.shelters, setParams])
 
@@ -88,9 +94,9 @@ export default function Broadcasts() {
     <div className="hx-page">
       <Head title="Broadcasts" sub="Publish official updates to every family in this hurricane or to families assigned to one shelter." />
       <div className="hx-bc">
-        <form className={`hx-panel hx-compose hx-sev-${f.severity}`} onSubmit={submit}>
+        <form className={`hx-panel hx-compose hx-sev-${f.severity}`} onSubmit={submit} ref={compose}>
           <div className="hx-compose-head">
-            <h2>New broadcast</h2>
+            <h2 id="hx-compose-title" tabIndex={-1}>New broadcast</h2>
             <div className="tpl">
               <label className="sr-only" htmlFor="hx-tpl">Template</label>
               <select id="hx-tpl" value={templateId} onChange={(e) => setTemplateId(e.target.value)}>

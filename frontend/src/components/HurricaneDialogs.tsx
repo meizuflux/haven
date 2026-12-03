@@ -1,5 +1,7 @@
 import { useState, type FormEvent } from 'react'
+import { useAuth } from '../auth'
 import { useData } from '../data'
+import { isDemoMode } from '../demo/mode'
 import type { HurricanePhaseState } from '../lib/hurricane'
 import { errorMessage } from '../lib/ops'
 import { Modal } from './ui'
@@ -14,7 +16,7 @@ export function useHurricanePhase(): HurricanePhaseState | null {
 const STATUS_CHECKING = 'Hurricane status is still loading. Try again in a moment.'
 const STATUS_UNAVAILABLE = 'Hurricane status is unavailable. Refresh the dashboard before changing the hurricane.'
 
-export function InitiateHurricaneDialog({ onClose }: { onClose: () => void }) {
+export function InitiateHurricaneDialog({ onClose, returnFocus }: { onClose: (success?: boolean) => void; returnFocus?: () => HTMLElement | null }) {
   const d = useData()
   const phase = useHurricanePhase()
   const canInitiate = phase === 'peace'
@@ -32,7 +34,7 @@ export function InitiateHurricaneDialog({ onClose }: { onClose: () => void }) {
     setError(null)
     try {
       await d.mutate((api, id) => api.initiateHurricane(id, { name: trimmed, category }))
-      onClose()
+      onClose(true)
     } catch (err) {
       setError(errorMessage(err))
       setPending(false)
@@ -40,7 +42,7 @@ export function InitiateHurricaneDialog({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <Modal title="Initiate hurricane" onClose={() => !pending && onClose()}>
+    <Modal title="Initiate hurricane" onClose={() => !pending && onClose(false)} returnFocus={returnFocus}>
       <form className="hx-form" onSubmit={submit}>
         <div className="hx-row">
           <label className="hx-field">
@@ -59,7 +61,7 @@ export function InitiateHurricaneDialog({ onClose }: { onClose: () => void }) {
         {phase === 'active' && <p className="notice notice-error" role="alert">A hurricane is already active.</p>}
         {error && <p className="notice notice-error" role="alert">{error}</p>}
         <div className="hx-form-actions">
-          <button type="button" className="btn" onClick={onClose} disabled={pending}>Cancel</button>
+          <button type="button" className="btn" onClick={() => onClose(false)} disabled={pending}>Cancel</button>
           <button type="submit" className="btn btn-danger" disabled={pending || !canInitiate}>
             {pending ? 'Initiating…' : phase === 'unavailable' ? 'Status unavailable' : canInitiate ? 'Initiate' : 'Checking status…'}
           </button>
@@ -69,19 +71,68 @@ export function InitiateHurricaneDialog({ onClose }: { onClose: () => void }) {
   )
 }
 
-export function ResetHurricaneDialog({ onClose }: { onClose: () => void }) {
+export function ResetHurricaneDialog({ onClose, returnFocus }: { onClose: (success?: boolean) => void; returnFocus?: () => HTMLElement | null }) {
   const d = useData()
   const phase = useHurricanePhase()
   const canReset = phase === 'active'
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const incident = d.disaster?.name || 'this incident'
+  const hurricane = d.hurricane?.hurricane
+  const event = hurricane ? `${hurricane.name} (Category ${hurricane.category})` : 'this evacuation'
 
   async function confirm() {
-    if (!canReset) return setError(phase === 'unavailable' ? STATUS_UNAVAILABLE : 'No hurricane is active.')
+    if (!canReset) return setError(phase === 'unavailable' ? STATUS_UNAVAILABLE : 'No evacuation is active.')
     setPending(true)
     setError(null)
     try {
       await d.mutate((api, id) => api.resetHurricane(id))
+      onClose(true)
+    } catch (err) {
+      setError(errorMessage(err))
+      setPending(false)
+    }
+  }
+
+  return (
+    <Modal title="End evacuation" onClose={() => !pending && onClose(false)} returnFocus={returnFocus}>
+      <div className="hx-form">
+        <p>
+          Ends {event} for <strong>{incident}</strong> and returns the dashboard to all clear.
+          It removes the evacuation-order broadcast and initiation activity created when this
+          evacuation started. Household profiles, shelters and family reports are kept.
+        </p>
+        <p className="small muted">
+          {isDemoMode
+            ? 'This changes the demo incident record, not just this browser. To restore the local demo scenario instead, close this and use Reset demo in the main menu.'
+            : 'This changes the incident record for every operator. It is not the same as resetting the browser demo.'}
+        </p>
+        {phase === 'unavailable' && <p className="notice notice-error" role="alert">{STATUS_UNAVAILABLE}</p>}
+        {phase === 'peace' && <p className="notice notice-error" role="alert">No evacuation is active.</p>}
+        {error && <p className="notice notice-error" role="alert">{error}</p>}
+        <div className="hx-form-actions">
+          <button type="button" className="btn" onClick={() => onClose(false)} disabled={pending}>Cancel</button>
+          <button type="button" className="btn btn-primary" onClick={confirm} disabled={pending || !canReset}>
+            {pending ? 'Ending evacuation…' : phase === 'unavailable' ? 'Status unavailable' : canReset ? 'End evacuation' : 'Checking status…'}
+          </button>
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
+// Resetting the demo clears only this browser's saved overlay, but that is easy
+// to confuse with ending the incident, so disclose the scope before clearing it.
+export function ResetDemoDialog({ onClose }: { onClose: () => void }) {
+  const { resetDemo } = useAuth()
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  async function confirm() {
+    setPending(true)
+    setError(null)
+    try {
+      await resetDemo()
       onClose()
     } catch (err) {
       setError(errorMessage(err))
@@ -90,16 +141,18 @@ export function ResetHurricaneDialog({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <Modal title="Stop disaster" onClose={() => !pending && onClose()}>
+    <Modal title="Reset demo" onClose={() => !pending && onClose()}>
       <div className="hx-form">
-        <p>This ends the hurricane, removes the demo's evacuation broadcast and its activity, and returns the dashboard to peace. Household profiles and shelters are kept.</p>
-        {phase === 'unavailable' && <p className="notice notice-error" role="alert">{STATUS_UNAVAILABLE}</p>}
-        {phase === 'peace' && <p className="notice notice-error" role="alert">No hurricane is active.</p>}
+        <p>
+          Restores this browser to the demo's starting scenario. It removes demo changes saved
+          in this browser, including any initiation, stop and family-report actions you made.
+          The shared demo database and anything already sent to families are not changed.
+        </p>
         {error && <p className="notice notice-error" role="alert">{error}</p>}
         <div className="hx-form-actions">
           <button type="button" className="btn" onClick={onClose} disabled={pending}>Cancel</button>
-          <button type="button" className="btn btn-primary" onClick={confirm} disabled={pending || !canReset}>
-            {pending ? 'Stopping…' : phase === 'unavailable' ? 'Status unavailable' : canReset ? 'Stop disaster' : 'Checking status…'}
+          <button type="button" className="btn btn-primary" onClick={confirm} disabled={pending}>
+            {pending ? 'Resetting…' : 'Reset this browser'}
           </button>
         </div>
       </div>

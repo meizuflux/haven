@@ -19,9 +19,11 @@ import EvacuationPreview from '../pages/EvacuationPreview'
 // dashboard's navigation never replaces the landing page or the view switcher.
 export default function DashboardApp() {
   const { user } = useAuth()
+  // Signed-in routes set a route-specific title from Layout; keep a useful one
+  // for the sign-in screen, which renders without the dashboard shell.
   useEffect(() => {
-    document.title = isDemoMode ? 'Haven Operations — Demo dashboard' : 'Haven Operations - Hurricane evacuation'
-  }, [])
+    if (!user) document.title = isDemoMode ? 'Sign in · Haven Operations demo' : 'Sign in · Haven Operations'
+  }, [user])
   if (!user) return <Login />
   return (
     <DataProvider>

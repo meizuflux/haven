@@ -1,25 +1,92 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { X } from 'lucide-react'
 import { api } from '../api'
 import type { Family } from '../api/types'
 import type { ShelterLevel } from '../lib/format'
 import { errorMessage, loadAllFamilies } from '../lib/ops'
 
-export function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
+// Inert every sibling of the dialog so background links and buttons leave both
+// the Tab order and the accessibility tree while the dialog is open.
+function inertBackground(dialog: HTMLElement | null) {
+  if (!dialog) return () => {}
+  const backdrop = dialog.closest<HTMLElement>('.hx-modal-back')
+  const host = dialog.closest<HTMLElement>('.hx') || document.body
+  const changed: HTMLElement[] = []
+  // Inert every sibling on the path from the backdrop up to the app root, so a
+  // dialog opened from inside a page also silences that page's background.
+  let node: HTMLElement | null = backdrop ?? dialog
+  while (node && node !== host && node.parentElement) {
+    for (const child of Array.from(node.parentElement.children)) {
+      if (child === node) continue
+      const el = child as HTMLElement & { inert?: boolean }
+      if (el.inert) continue
+      el.inert = true
+      changed.push(el)
+    }
+    node = node.parentElement
+  }
+  return () => changed.forEach((el) => { (el as HTMLElement & { inert?: boolean }).inert = false })
+}
+
+type ModalProps = {
+  title: string
+  onClose: () => void
+  children: ReactNode
+  wide?: boolean
+  /** Where focus should land on close when the invoking control no longer exists. */
+  returnFocus?: () => HTMLElement | null
+}
+
+export function Modal({ title, onClose, children, wide, returnFocus }: ModalProps) {
   const ref = useRef<HTMLDivElement>(null)
+  const titleId = useId()
   const close = useRef(onClose)
   close.current = onClose
+  const finalFocus = useRef(returnFocus)
+  finalFocus.current = returnFocus
+
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && close.current()
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const dialog = ref.current
+    const restoreBackground = inertBackground(dialog)
+    const focusables = () => Array.from(dialog?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        close.current()
+        return
+      }
+      if (e.key !== 'Tab') return
+      const items = focusables()
+      if (!items.length) return e.preventDefault()
+      const first = items[0]
+      const last = items[items.length - 1]
+      if (e.shiftKey && (document.activeElement === first || !dialog?.contains(document.activeElement))) {
+        e.preventDefault()
+        last.focus()
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault()
+        first.focus()
+      }
+    }
     document.addEventListener('keydown', onKey)
-    ref.current?.querySelector<HTMLElement>('input, select, textarea, button:not(.icon-btn)')?.focus()
-    return () => document.removeEventListener('keydown', onKey)
+    dialog?.querySelector<HTMLElement>('input, select, textarea, button:not(.icon-btn)')?.focus()
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      restoreBackground()
+      const target = finalFocus.current?.()
+      if (target?.isConnected) target.focus()
+      else if (opener?.isConnected) opener.focus()
+    }
   }, [])
+
   return (
     <div className="hx-modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className={`hx-modal ${wide ? 'wide' : ''}`} role="dialog" aria-modal="true" aria-label={title} ref={ref}>
+      <div className={`hx-modal ${wide ? 'wide' : ''}`} role="dialog" aria-modal="true" aria-labelledby={titleId} ref={ref}>
         <div className="hx-modal-head">
-          <h2>{title}</h2>
+          <h2 id={titleId}>{title}</h2>
           <button className="icon-btn" onClick={onClose} aria-label="Close"><X size={18} /></button>
         </div>
         {children}
@@ -32,7 +99,7 @@ export function Head({ title, sub, children }: { title: string; sub?: string; ch
   return (
     <div className="hx-head">
       <div>
-        <h1>{title}</h1>
+        <h1 tabIndex={-1}>{title}</h1>
         {sub && <p>{sub}</p>}
       </div>
       {children && <div className="actions">{children}</div>}
