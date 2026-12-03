@@ -25,29 +25,28 @@ export default function Landing() {
           <section className="lp-intro" aria-labelledby="lp-title">
             <h1 id="lp-title">Hurricane evacuation demo</h1>
             <p className="lp-lede">
-              Haven started as a hackathon project for coordinating evacuations. Try the demo with
-              synthetic data and no sign-in.
+              Haven began as a hackathon project. Try the demo with synthetic data and no sign-in.
             </p>
             <div className="lp-actions">
-              <Link className="lp-primary" to="/demo/operator">Open operator demo</Link>
+              <Link className="lp-primary" to="/demo/operator">Open dashboard demo</Link>
               <Link className="lp-secondary" to="/demo/resident">Resident view</Link>
             </div>
           </section>
 
           <section className="lp-workflow" aria-labelledby="lp-workflow-title">
-            <h2 id="lp-workflow-title">From operator to household</h2>
+            <h2 id="lp-workflow-title">How it works</h2>
             <dl className="lp-workflow-list">
               <div className="lp-workflow-row">
                 <dt>Operator</dt>
                 <dd>
-                  Compare nearest-shelter and Haven plans by unmet needs, shelter capacity, and
-                  travel distance. Issue an evacuation order in the dashboard.
+                  Compare nearest-shelter routing with Haven’s plan by unmet needs, shelter capacity,
+                  and travel distance. Then issue an evacuation order.
                 </dd>
               </div>
               <div className="lp-workflow-row">
                 <dt>Household</dt>
                 <dd>
-                  See the order, assigned shelter, and preparation steps in the resident view.
+                  Receive the order and see your assigned shelter and how to prepare.
                 </dd>
               </div>
             </dl>

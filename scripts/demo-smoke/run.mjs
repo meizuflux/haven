@@ -559,11 +559,11 @@ export async function main() {
       const text = await pageA.text()
       for (const expected of [
         'Hurricane evacuation demo',
-        'Haven started as a hackathon project for coordinating evacuations.',
+        'Haven began as a hackathon project.',
         'Try the demo with synthetic data and no sign-in.',
-        'Open operator demo',
+        'Open dashboard demo',
         'Resident view',
-        'From operator to household',
+        'How it works',
         'Source on GitHub',
       ]) {
         assert(text.includes(expected), `landing is missing ${JSON.stringify(expected)}`)
