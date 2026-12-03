@@ -196,7 +196,10 @@ function buildResident() {
   const bin = ensureNodeModules('app')
   const out = join(BUILD, 'resident')
   rmSync(out, { recursive: true, force: true })
-  run(join(bin, 'expo'), ['export', '--platform', 'web', '--output-dir', out], {
+  // Clear Metro's transform cache before every export. A stale cache can omit Expo Router's route
+  // context and produce a blank resident document ("No routes found") even when the source and
+  // dependencies are unchanged, which surfaces as the resident iframe timing out.
+  run(join(bin, 'expo'), ['export', '--platform', 'web', '--clear', '--output-dir', out], {
     cwd: join(REPO, 'app'),
     // One origin: explicit web demo mode, assets under /resident/, and API calls relative to the page origin.
     env: {

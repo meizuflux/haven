@@ -60,6 +60,10 @@ The resident build is also compiled with `EXPO_PUBLIC_API_SAME_ORIGIN=1`, so its
 relative `/api/...` URLs against the page origin instead of `http://127.0.0.1:8000`. This is the
 one-origin contract required for both frames to share `localStorage`.
 
+Each run clears Metro's transform cache before the resident export. A stale cache can omit Expo
+Router's route context and emit a blank resident document (`No routes found`) even when the source
+and dependencies are unchanged, which otherwise appears as the resident iframe timing out.
+
 The demo reads only the isolated, read-only routes under `/api/demo/...`. It never signs in, creates
 a session, or writes to the database; initiate publishes only to the browser overlay. The protected
 `/api/families...` and operator preview routes stay closed (401 without a token), and the ordinary
