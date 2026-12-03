@@ -17,13 +17,16 @@ def database_path() -> Path:
 
 def demo_database_path() -> Path | None:
     """The isolated disposable demo database, or None when demo reads are not configured."""
-    value = os.environ.get("DEMO_DATABASE_PATH")
+    value = os.environ.get("DEMO_DATABASE_PATH", "").strip()
     return Path(value) if value else None
 
 
 @asynccontextmanager
-async def connect_to(path: Path):
-    connection = await apsw.Connection.as_async(str(path))
+async def connect_to(path: Path, *, readonly: bool = False):
+    if readonly:
+        connection = await apsw.Connection.as_async(str(path), flags=apsw.SQLITE_OPEN_READONLY)
+    else:
+        connection = await apsw.Connection.as_async(str(path))
     try:
         # A two-pool reassignment may spend five seconds optimizing each pool.
         await connection.set_busy_timeout(15000)

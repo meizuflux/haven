@@ -120,6 +120,43 @@ def test_demo_reads_fail_closed_without_demo_configuration(tmp_path, monkeypatch
         assert response.status_code == 404
         assert response.json()["error"]["code"] == "demo_not_configured"
 
+    # Whitespace, directory paths, and non-SQLite files also fail closed with 404.
+    invalid_dir = tmp_path / "dir_not_db"
+    invalid_dir.mkdir()
+    not_sqlite = tmp_path / "not_sqlite.sqlite3"
+    not_sqlite.write_text("not a sqlite database", encoding="utf-8")
+    for bad_value in ("   ", str(invalid_dir), str(not_sqlite)):
+        monkeypatch.setenv("DEMO_DATABASE_PATH", bad_value)
+        with TestClient(app=app) as client:
+            response = client.get("/api/demo/disasters")
+            assert response.status_code == 404
+            assert response.json()["error"]["code"] == "demo_not_configured"
+
+
+def test_demo_reads_succeed_on_readonly_demo_database_and_directory(tmp_path, monkeypatch):
+    readonly_dir = tmp_path / "ro_demo"
+    readonly_dir.mkdir()
+    demo = readonly_dir / "demo.sqlite3"
+    seed_demo(demo, monkeypatch)
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "app.sqlite3"))
+    monkeypatch.setenv("DEMO_DATABASE_PATH", str(demo))
+
+    demo.chmod(0o444)
+    readonly_dir.chmod(0o555)
+    try:
+        with TestClient(app=app) as client:
+            for path in (
+                "/api/demo/disasters",
+                f"/api/demo/disasters/{DEMO_DISASTER}/alerts?limit=10",
+                f"/api/demo/disasters/{DEMO_DISASTER}/evacuation/preview",
+                "/api/demo/families/family_0062/plan",
+            ):
+                response = client.get(path)
+                assert response.status_code == 200, path
+    finally:
+        readonly_dir.chmod(0o755)
+        demo.chmod(0o644)
+
 
 def test_demo_reads_exclude_same_disaster_records_from_the_application_database(
     tmp_path, monkeypatch

@@ -48,9 +48,13 @@ create-operator:
 demo-data:
     DATABASE_PATH="${DEMO_DATABASE_PATH:-${DATABASE_PATH:-disaster_response.sqlite3}}" uv run --locked python -m haven.demo_data
 
-# Run the development server with demo reads enabled against the local demo database.
+# Recreate the isolated public-demo SQLite file (separate from the application database).
+demo-seed:
+    DATABASE_PATH="${DEMO_DATABASE_PATH:-demo.sqlite3}" uv run --locked python -m haven.demo_data
+
+# Run the development server with isolated demo reads enabled alongside the application database.
 demo-dev:
-    DATABASE_PATH="${DATABASE_PATH:-disaster_response.sqlite3}" DEMO_DATABASE_PATH="${DEMO_DATABASE_PATH:-${DATABASE_PATH:-disaster_response.sqlite3}}" uv run --locked litestar --app haven.app:app run --reload
+    DATABASE_PATH="${DATABASE_PATH:-disaster_response.sqlite3}" DEMO_DATABASE_PATH="${DEMO_DATABASE_PATH:-demo.sqlite3}" uv run --locked litestar --app haven.app:app run --reload
 
 # Compare allocation profiles without editing the app database.
 analyze-allocation *args:

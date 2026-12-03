@@ -7,9 +7,11 @@ means records introduced into the real application database (even under the same
 derived previews/alerts can never appear here. No route authenticates or mutates.
 """
 
-from contextlib import asynccontextmanager
+import json
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Annotated
 
+import apsw
 from litestar import Router, get
 from litestar.params import FromPath, QueryParameter
 
@@ -47,23 +49,26 @@ def require_demo(disaster_id: str) -> None:
 
 def demo_connection_path():
     path = demo_database_path()
-    if path is None or not path.exists():
+    if path is None or not path.is_file():
         error(404, "demo_not_configured", "The public demo is not configured on this server.")
     return path
 
 
 @asynccontextmanager
 async def demo_connect():
-    async with connect_to(demo_connection_path()) as connection:
+    path = demo_connection_path()
+    async with AsyncExitStack() as stack:
         try:
+            connection = await stack.enter_async_context(connect_to(path, readonly=True))
             marker = await (
                 await connection.execute(
                     "SELECT 1 FROM demo_seed WHERE disaster_id = ?", (DEMO_DISASTER_ID,)
                 )
             ).fetchone()
-        except Exception:
+        except apsw.Error:
             marker = None
-        if marker is None:
+            connection = None
+        if connection is None or marker is None:
             error(404, "demo_not_configured", "The public demo is not configured on this server.")
         yield connection
 
@@ -158,7 +163,7 @@ async def demo_plan(family_id: FromPath[str]) -> Plan:
         ).fetchone()
     if row is None:
         error(404, "plan_not_found", "No plan has been generated for this demo family.")
-    return public_plan(row[0] if isinstance(row[0], dict) else __import__("json").loads(row[0]))
+    return public_plan(row[0] if isinstance(row[0], dict) else json.loads(row[0]))
 
 
 @get(

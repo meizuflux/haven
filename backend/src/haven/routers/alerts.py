@@ -48,97 +48,101 @@ async def alerts_for(connection, disaster_id: str, limit: int = 100, offset: int
         )
 
     await connection.execute("BEGIN")
-    await require_disaster(connection, disaster_id)
-    rows = await (
-        await connection.execute(
-            "SELECT s.id, s.name, s.status, s.capacity_json, s.resources_json, "
-            "s.updated_at, COALESCE(SUM(a.people), 0), MAX(a.updated_at), b.allocation_budget "
-            "FROM shelters s LEFT JOIN current_assignments a ON a.shelter_id = s.id "
-            "LEFT JOIN shelter_capacity_budgets b ON b.shelter_id = s.id "
-            "WHERE s.disaster_id = ? GROUP BY s.id",
-            (disaster_id,),
-        )
-    ).fetchall()
-    for (
-        identity,
-        name,
-        status,
-        raw_capacity,
-        raw_resources,
-        updated,
-        assigned,
-        assignment_updated,
-        budget,
-    ) in rows:
-        capacity = json.loads(raw_capacity)
-        total = capacity["total_people"]
-        over = max(0, assigned - total)
-        over_budget = max(0, assigned - budget) if budget is not None else 0
-        updated = max(updated, assignment_updated or updated)
-        if (
-            over
-            or over_budget
-            or status == "full"
-            or (status == "open" and capacity["available_people"] == 0)
-        ):
-            message = (
-                f"{name} is over its listed capacity by {over} people. Coordinate overflow support."
-                if over
-                else f"{name} has no reported free capacity. Coordinate overflow support."
+    try:
+        await require_disaster(connection, disaster_id)
+        rows = await (
+            await connection.execute(
+                "SELECT s.id, s.name, s.status, s.capacity_json, s.resources_json, "
+                "s.updated_at, COALESCE(SUM(a.people), 0), MAX(a.updated_at), b.allocation_budget "
+                "FROM shelters s LEFT JOIN current_assignments a ON a.shelter_id = s.id "
+                "LEFT JOIN shelter_capacity_budgets b ON b.shelter_id = s.id "
+                "WHERE s.disaster_id = ? GROUP BY s.id",
+                (disaster_id,),
             )
-            add(
-                "shelter_capacity_overflow",
-                "critical" if over else "warning",
-                message,
-                updated,
-                shelter_id=identity,
-                details={
-                    "assigned_people": assigned,
-                    "total_people": total,
-                    "people_over_capacity": over,
-                    "people_over_allocation_budget": over_budget,
-                },
-            )
-        if status == "closed":
-            continue
-        for resource, availability in json.loads(raw_resources).items():
-            if availability in ("limited", "unavailable"):
+        ).fetchall()
+        for (
+            identity,
+            name,
+            status,
+            raw_capacity,
+            raw_resources,
+            updated,
+            assigned,
+            assignment_updated,
+            budget,
+        ) in rows:
+            capacity = json.loads(raw_capacity)
+            total = capacity["total_people"]
+            over = max(0, assigned - total)
+            over_budget = max(0, assigned - budget) if budget is not None else 0
+            updated = max(updated, assignment_updated or updated)
+            if (
+                over
+                or over_budget
+                or status == "full"
+                or (status == "open" and capacity["available_people"] == 0)
+            ):
+                message = (
+                    f"{name} is over its listed capacity by {over} people. Coordinate overflow support."
+                    if over
+                    else f"{name} has no reported free capacity. Coordinate overflow support."
+                )
                 add(
-                    f"shelter_{resource}_{availability}",
-                    "critical" if availability == "unavailable" else "warning",
-                    f"{name}: {resource} is {availability}. Coordinate supplies.",
+                    "shelter_capacity_overflow",
+                    "critical" if over else "warning",
+                    message,
                     updated,
                     shelter_id=identity,
-                    details={"resource": resource, "availability": availability},
+                    details={
+                        "assigned_people": assigned,
+                        "total_people": total,
+                        "people_over_capacity": over,
+                        "people_over_allocation_budget": over_budget,
+                    },
                 )
+            if status == "closed":
+                continue
+            for resource, availability in json.loads(raw_resources).items():
+                if availability in ("limited", "unavailable"):
+                    add(
+                        f"shelter_{resource}_{availability}",
+                        "critical" if availability == "unavailable" else "warning",
+                        f"{name}: {resource} is {availability}. Coordinate supplies.",
+                        updated,
+                        shelter_id=identity,
+                        details={"resource": resource, "availability": availability},
+                    )
 
-    plans = await (
-        await connection.execute(
-            "SELECT p.plan_json FROM families f JOIN plans p ON p.family_id = f.id "
-            "AND p.version = (SELECT MAX(p2.version) FROM plans p2 WHERE p2.family_id = f.id) "
-            "WHERE f.disaster_id = ?",
-            (disaster_id,),
-        )
-    ).fetchall()
-    for (raw_plan,) in plans:
-        plan = json.loads(raw_plan)
-        for alert in plan.get("alerts", []):
-            if alert["code"] == "shelter_capacity_overflow":
-                continue  # One authoritative capacity alert per shelter above.
-            add(
-                alert["code"],
-                alert["severity"],
-                alert["message"],
-                plan["updated_at"],
-                shelter_id=alert.get("shelter_id"),
-                family_id=plan["family_id"],
-                details={
-                    key: value
-                    for key, value in alert.items()
-                    if key not in {"code", "severity", "message", "shelter_id"}
-                },
+        plans = await (
+            await connection.execute(
+                "SELECT p.plan_json FROM families f JOIN plans p ON p.family_id = f.id "
+                "AND p.version = (SELECT MAX(p2.version) FROM plans p2 WHERE p2.family_id = f.id) "
+                "WHERE f.disaster_id = ?",
+                (disaster_id,),
             )
-    await connection.execute("COMMIT")
+        ).fetchall()
+        for (raw_plan,) in plans:
+            plan = json.loads(raw_plan)
+            for alert in plan.get("alerts", []):
+                if alert["code"] == "shelter_capacity_overflow":
+                    continue  # One authoritative capacity alert per shelter above.
+                add(
+                    alert["code"],
+                    alert["severity"],
+                    alert["message"],
+                    plan["updated_at"],
+                    shelter_id=alert.get("shelter_id"),
+                    family_id=plan["family_id"],
+                    details={
+                        key: value
+                        for key, value in alert.items()
+                        if key not in {"code", "severity", "message", "shelter_id"}
+                    },
+                )
+        await connection.execute("COMMIT")
+    except BaseException:
+        await connection.execute("ROLLBACK")
+        raise
 
     # Stable ties make repeated paginated requests deterministic on unchanged data.
     alerts.sort(key=lambda alert: alert["id"])
