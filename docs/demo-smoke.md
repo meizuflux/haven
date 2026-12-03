@@ -93,8 +93,10 @@ read, and no `/demo/v1/seed.json`, `/demo/seed.v1.json`, or any other `/demo/*.j
 application database is never consulted, so a record introduced into `golden_gate_hurricane` in the
 normal database cannot appear in the demo, and previews/alerts are computed only from the seeded
 demo rows. When `DEMO_DATABASE_PATH` is unset or the file is missing, every demo route returns
-`404 demo_not_configured`; there is no fallback to `DATABASE_PATH`. `just demo-data` seeds the demo
-file without creating a second seed artifact.
+`404 demo_not_configured`; there is no fallback to `DATABASE_PATH`. The route also requires the
+`demo_seed` marker that `just demo-data` writes, so pointing the setting at an ordinary application
+database fails closed instead of exposing it. `just demo-data` seeds the demo file without creating
+a second seed artifact.
 
 ## Build outputs and ignore rules
 
