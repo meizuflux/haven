@@ -43,9 +43,15 @@ check: lint format-check typecheck test
 create-operator:
     uv run --locked python -m haven.create_operator
 
-# Recreate the disposable SQLite database with fresh demo accounts and the Estates scenario.
+# Export the static browser seed from the current demo database (read-only).
+demo-export:
+    uv run --locked python scripts/export_demo_seed.py
+
+# Recreate the disposable SQLite database with fresh demo accounts and the Estates scenario,
+# then export the static browser seed from that same snapshot.
 demo-data:
     uv run --locked python -m haven.demo_data
+    uv run --locked python scripts/export_demo_seed.py
 
 # Compare allocation profiles without editing the app database.
 analyze-allocation *args:
