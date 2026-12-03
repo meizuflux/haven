@@ -70,16 +70,16 @@ const zDisasters = z.object({ disasters: z.array(disasterSchema) });
 const zShelters = z.object({ shelters: z.array(shelterSchema) });
 const zUpdates = z.object({ updates: z.array(updateSchema) });
 
-async function listDisasters() { return (await http('/api/disasters', zDisasters)).disasters; }
+async function listDisasters() { return (await http('/api/demo/disasters', zDisasters)).disasters; }
 
 async function fetchAll(): Promise<Data | null> {
   const family = await http('/api/demo/families/' + enc(DEMO_RESIDENT_ID), familySchema);
   const [disasters, shelters, plan, updates, hurricane] = await Promise.all([
     listDisasters(),
-    http('/api/shelters?disaster_id=' + enc(family.disaster_id), zShelters).then((r) => r.shelters),
+    http('/api/demo/disasters/' + enc(family.disaster_id) + '/shelters', zShelters).then((r) => r.shelters),
     http('/api/demo/families/' + enc(family.id) + '/plan', planSchema),
-    http('/api/disasters/' + enc(family.disaster_id) + '/updates', zUpdates).then((r) => r.updates),
-    http('/api/disasters/' + enc(family.disaster_id) + '/hurricane', hurricaneSchema),
+    http('/api/demo/disasters/' + enc(family.disaster_id) + '/updates', zUpdates).then((r) => r.updates),
+    http('/api/demo/disasters/' + enc(family.disaster_id) + '/hurricane', hurricaneSchema),
   ]);
   const overlay = getOverlay();
   const disaster = disasters.find((item) => item.id === family.disaster_id)

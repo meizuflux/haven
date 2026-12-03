@@ -75,7 +75,7 @@ export const demoApi = {
   me: async (): Promise<User> => DEMO_USER,
 
   listDisasters: (): Promise<Disaster[]> =>
-    request<{ disasters: Disaster[] }>('GET', '/disasters').then((data) => data.disasters),
+    request<{ disasters: Disaster[] }>('GET', '/demo/disasters').then((data) => data.disasters),
 
   listFamilies: async (disasterId: string, limit = 50, offset = 0): Promise<FamilyPage> => {
     const page = await request<FamilyPage>(
@@ -121,7 +121,10 @@ export const demoApi = {
   },
 
   listShelters: async (disasterId: string): Promise<Shelter[]> => {
-    const data = await request<{ shelters: Shelter[] }>('GET', `/shelters?disaster_id=${e(disasterId)}`)
+    const data = await request<{ shelters: Shelter[] }>(
+      'GET',
+      `/demo/disasters/${e(disasterId)}/shelters`,
+    )
     return applyShelters(data.shelters, demoOverlay()) ?? data.shelters
   },
 
@@ -137,7 +140,10 @@ export const demoApi = {
   },
 
   listUpdates: async (disasterId: string): Promise<Update[]> => {
-    const data = await request<{ updates: Update[] }>('GET', `/disasters/${e(disasterId)}/updates`)
+    const data = await request<{ updates: Update[] }>(
+      'GET',
+      `/demo/disasters/${e(disasterId)}/updates`,
+    )
     return applyUpdates(data.updates, demoOverlay())
   },
 
@@ -178,7 +184,7 @@ export const demoApi = {
   getHurricane: async (disasterId: string): Promise<HurricaneStatus> => {
     const overlay = demoOverlay()
     return overlay.hurricane
-      ?? request<HurricaneStatus>('GET', `/disasters/${e(disasterId)}/hurricane`)
+      ?? request<HurricaneStatus>('GET', `/demo/disasters/${e(disasterId)}/hurricane`)
   },
 
   initiateHurricane: async (disasterId: string, body: { name?: string; category?: number } = {}): Promise<HurricaneStatus> => {
