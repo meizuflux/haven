@@ -550,17 +550,29 @@ export async function main() {
     state.pageA = pageA
     log('\n== Browser A: landing, compare, initiate, resident, reload, reset ==')
 
-    await check('landing page renders the public entry points', async () => {
+    await check('landing page renders the public brief and entry links', async () => {
       await pageA.goto(`${origin}/`)
-      await pageA.waitFor('document.body.innerText.includes("One order.")', { label: 'landing hero' })
+      await pageA.waitFor('document.body.innerText.includes("Hurricane evacuation demo")', { label: 'landing heading' })
       const text = await pageA.text()
-      for (const expected of ['One order.', 'Start the walkthrough', 'Resident view', 'No sign-in', 'Synthetic data']) {
+      for (const expected of [
+        'Hurricane evacuation demo',
+        'Haven started as a hackathon project for coordinating evacuations.',
+        'Try the demo with synthetic data and no sign-in.',
+        'Open operator demo',
+        'Resident view',
+        'From operator to household',
+        'Source on GitHub',
+      ]) {
         assert(text.includes(expected), `landing is missing ${JSON.stringify(expected)}`)
       }
-      const links = await pageA.evaluate('Array.from(document.querySelectorAll("a")).map((a) => a.href)')
-      assert(links.includes(`${origin}/demo/operator`), 'landing has no /demo/operator link')
+      const links = await pageA.evaluate('Array.from(document.querySelectorAll("a")).map((a) => a.getAttribute("href"))')
+      const count = (href) => links.filter((value) => value === href).length
+      assert(count('/demo/operator') === 1, `landing should have exactly one /demo/operator link, found ${count('/demo/operator')}`)
+      assert(count('/demo/resident') === 1, `landing should have exactly one /demo/resident link, found ${count('/demo/resident')}`)
+      const repoUrl = 'https://github.com/meizuflux/haven'
+      assert(count(repoUrl) === 1, `landing should have exactly one repository link, found ${count(repoUrl)}`)
       await pageA.screenshot(join(ARTIFACTS, '01-landing.png'))
-      return 'hero, both entry links, three demo facts'
+      return 'brief heading, simulation and no-sign-in copy, one operator, resident, and source link each'
     })
 
     await check('operator dashboard mounts inside the demo shell', async () => {

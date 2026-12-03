@@ -84,7 +84,8 @@ variable unset keeps `expo start --web` at the root for local development.
 
 The harness asserts:
 
-1. The landing page renders the hero, both entry links, and the demo facts.
+1. The landing page renders the hurricane demo brief, the simulation and no-sign-in copy, and
+   exactly one operator demo, resident view, and source link each.
 2. Demo reads are isolated to `DEMO_DATABASE_PATH`: the empty application database stays empty,
    a non-demo disaster is 404, and the protected family/preview routes are 401 without a token.
 3. The operator dashboard mounts inside the shell at `/dashboard/` with no sign-in gate.
