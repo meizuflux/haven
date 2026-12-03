@@ -4,7 +4,8 @@ export class ApiError extends Error {
 }
 export function makeHttpClient(baseUrl: string, getToken: () => Promise<string | null>, timeoutMs = 15000) {
   return async function request<T>(path: string, schema: z.ZodType<T>, options: { method?: string; body?: unknown; signal?: AbortSignal; timeout?: number; idempotencyKey?: string } = {}): Promise<T> {
-    if (!baseUrl) throw new ApiError('Set EXPO_PUBLIC_API_BASE_URL to connect to your team’s backend.');
+    // An empty baseUrl means same-origin deployment: request /api/... from the page's own host.
+    const url = `${baseUrl}${path}`;
     const controller = new AbortController();
     const abort = () => controller.abort();
     if (options.signal?.aborted) controller.abort();
@@ -12,7 +13,7 @@ export function makeHttpClient(baseUrl: string, getToken: () => Promise<string |
     const timer = setTimeout(abort, options.timeout ?? timeoutMs);
     try {
       const token = await getToken();
-      const response = await fetch(`${baseUrl}${path}`, { method: options.method ?? 'GET', signal: controller.signal, headers: { Accept: 'application/json', ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(options.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : {}) }, ...(options.body ? { body: JSON.stringify(options.body) } : {}) });
+      const response = await fetch(`${url}`, { method: options.method ?? 'GET', signal: controller.signal, headers: { Accept: 'application/json', ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(options.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : {}) }, ...(options.body ? { body: JSON.stringify(options.body) } : {}) });
       if (!response.ok) {
         let detail = '';
         try { const error = await response.json(); if (typeof error?.error?.message === 'string') detail = error.error.message.slice(0, 400); } catch {}
