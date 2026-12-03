@@ -41,8 +41,6 @@ House locations come from Collier County's current single-family address points 
 
 The simulated shelter capacity totals 6,000. Shelter hubs have stable IDs and explicit simulated capacities/capabilities. To update an existing demo network while keeping accounts, households, reports, and plan history, preview with `uv run --locked python -m haven.refresh_demo_shelters`, then add `--apply`. A consistent database backup is saved under `.runtime/demo-shelter-backups/`; merged legacy site rows are removed only after their households are reassigned atomically. This updates curated demo sites only. Use `just demo-data` when a complete disposable reset is intended. Disaster creation is otherwise outside the REST contract.
 
-`just demo-data` is also the source of truth for the anonymous browser demo. After seeding the SQLite snapshot it runs the read-only `scripts/export_demo_seed.py` to write `../frontend/public/demo/seed.v1.json`. Use `just demo-export` to rewrite that flat version 1 seed from the current database without resetting it. The browser owns hurricane, broadcast and reset changes; the export only reads disasters, shelters, families, plans, updates, reports, activity, alerts and the evacuation comparison. The contract is in [`../docs/demo-seed.md`](../docs/demo-seed.md).
-
 ## Disaster response API
 
 All paths below start with `/api`. Handlers are grouped in `haven/routers`, with shared authorization in `api_common.py` and native async APSW connections in `db.py`.
