@@ -44,8 +44,13 @@ create-operator:
     uv run --locked python -m haven.create_operator
 
 # Recreate the disposable SQLite database with fresh demo accounts and the Estates scenario.
+# When DEMO_DATABASE_PATH is set, seed that isolated file instead of DATABASE_PATH.
 demo-data:
-    uv run --locked python -m haven.demo_data
+    DATABASE_PATH="${DEMO_DATABASE_PATH:-${DATABASE_PATH:-disaster_response.sqlite3}}" uv run --locked python -m haven.demo_data
+
+# Run the development server with demo reads enabled against the local demo database.
+demo-dev:
+    DATABASE_PATH="${DATABASE_PATH:-disaster_response.sqlite3}" DEMO_DATABASE_PATH="${DEMO_DATABASE_PATH:-${DATABASE_PATH:-disaster_response.sqlite3}}" uv run --locked litestar --app haven.app:app run --reload
 
 # Compare allocation profiles without editing the app database.
 analyze-allocation *args:

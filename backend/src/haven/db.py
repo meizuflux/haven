@@ -11,12 +11,19 @@ SCHEMA = Path(__file__).with_name("schema.sql")
 
 
 def database_path() -> Path:
+    """The application database used by authenticated reads and writes."""
     return Path(os.environ.get("DATABASE_PATH", "disaster_response.sqlite3"))
 
 
+def demo_database_path() -> Path | None:
+    """The isolated disposable demo database, or None when demo reads are not configured."""
+    value = os.environ.get("DEMO_DATABASE_PATH")
+    return Path(value) if value else None
+
+
 @asynccontextmanager
-async def connect():
-    connection = await apsw.Connection.as_async(str(database_path()))
+async def connect_to(path: Path):
+    connection = await apsw.Connection.as_async(str(path))
     try:
         # A two-pool reassignment may spend five seconds optimizing each pool.
         await connection.set_busy_timeout(15000)
@@ -24,6 +31,12 @@ async def connect():
         yield connection
     finally:
         await connection.aclose()
+
+
+@asynccontextmanager
+async def connect():
+    async with connect_to(database_path()) as connection:
+        yield connection
 
 
 async def initialize_schema() -> None:

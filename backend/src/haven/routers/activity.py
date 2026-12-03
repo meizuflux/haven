@@ -54,15 +54,19 @@ async def list_activity(
     limit: Annotated[int, QueryParameter(ge=1, le=1000)] = 50,
 ) -> ActivityList:
     async with connect() as connection:
-        await require_disaster(connection, disaster_id)
-        rows = await (
-            await connection.execute(
-                "SELECT id, disaster_id, type, summary, ref_kind, ref_id, actor_kind, "
-                "actor_id, actor_name, created_at FROM activity WHERE disaster_id = ? "
-                "ORDER BY created_at DESC, id DESC LIMIT ?",
-                (disaster_id, limit),
-            )
-        ).fetchall()
+        return await activity_for(connection, disaster_id, limit)
+
+
+async def activity_for(connection, disaster_id: str, limit: int = 50) -> ActivityList:
+    await require_disaster(connection, disaster_id)
+    rows = await (
+        await connection.execute(
+            "SELECT id, disaster_id, type, summary, ref_kind, ref_id, actor_kind, "
+            "actor_id, actor_name, created_at FROM activity WHERE disaster_id = ? "
+            "ORDER BY created_at DESC, id DESC LIMIT ?",
+            (disaster_id, limit),
+        )
+    ).fetchall()
     return {
         "activity": [
             {
