@@ -8,5 +8,6 @@ dist-native/
 coverage/
 
 .runtime/
+/.worktree/
 __pycache__/
 *.py[cod]

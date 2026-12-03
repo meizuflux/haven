@@ -1,0 +1,117 @@
+// Narrow regression coverage for the demo smoke harness lifecycle.
+//
+// Run with: node --test scripts/demo-smoke/run.test.mjs
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { freePort, startBackend } from './run.mjs'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const REPO = resolve(HERE, '../..')
+const RUN = join(HERE, 'run.mjs')
+
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
+
+function temporaryRuntime() {
+  return mkdtempSync(join(tmpdir(), 'haven-smoke-test-'))
+}
+
+function alive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error.code !== 'ESRCH'
+  }
+}
+
+async function waitForExit(pid, timeoutMs = 3_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (!alive(pid)) return true
+    await sleep(50)
+  }
+  return !alive(pid)
+}
+
+test('an early build failure replaces the old report with a current failed run', () => {
+  const runtime = temporaryRuntime()
+  try {
+    mkdirSync(runtime, { recursive: true })
+    const reportPath = join(runtime, 'report.json')
+    writeFileSync(reportPath, JSON.stringify({ status: 'passed', old_marker: true, generated_at: '2000-01-01T00:00:00.000Z' }))
+
+    const started = Date.now()
+    const result = spawnSync(process.execPath, [RUN, '--no-build'], {
+      cwd: REPO,
+      encoding: 'utf8',
+      env: { ...process.env, HAVEN_SMOKE_RUNTIME: runtime },
+    })
+
+    assert.notEqual(result.status, 0, `expected a nonzero exit, got ${result.status}\n${result.stdout}\n${result.stderr}`)
+    assert.ok(existsSync(reportPath), 'early failure did not write report.json')
+    const report = JSON.parse(readFileSync(reportPath, 'utf8'))
+    assert.equal(report.status, 'failed')
+    assert.equal(report.stage, 'build')
+    assert.match(report.failed, /--no-build requires an earlier frontend build/)
+    assert.equal(report.old_marker, undefined, 'the previous run report survived')
+    assert.equal(typeof report.run_id, 'string')
+    assert.ok(report.run_id.length > 0)
+    assert.ok(Date.parse(report.generated_at) >= started - 1_000, 'report timestamp is not from this run')
+    assert.deepEqual(report.checks, [])
+  } finally {
+    rmSync(runtime, { recursive: true, force: true })
+  }
+})
+
+test('a backend that never becomes healthy is stopped before the timeout error is reported', async () => {
+  const runtime = temporaryRuntime()
+  const pidFile = join(runtime, 'backend.pid')
+  try {
+    const port = await freePort()
+    const script = `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`
+    await assert.rejects(
+      startBackend({
+        command: process.execPath,
+        args: ['-e', script],
+        cwd: runtime,
+        appDatabase: join(runtime, 'app.sqlite3'),
+        demoDatabase: join(runtime, 'demo.sqlite3'),
+        port,
+        healthTimeoutMs: 600,
+      }),
+      /Backend did not become healthy within 600ms/,
+    )
+    const pid = Number(readFileSync(pidFile, 'utf8'))
+    assert.ok(Number.isInteger(pid) && pid > 0, 'fake backend did not record its pid')
+    assert.ok(await waitForExit(pid), `partially started backend ${pid} was left running`)
+  } finally {
+    rmSync(runtime, { recursive: true, force: true })
+  }
+})
+
+test('a backend that exits before health is detected without waiting for the full timeout', async () => {
+  const runtime = temporaryRuntime()
+  try {
+    const started = Date.now()
+    await assert.rejects(
+      startBackend({
+        command: process.execPath,
+        args: ['-e', 'process.exit(3)'],
+        cwd: runtime,
+        appDatabase: join(runtime, 'app.sqlite3'),
+        demoDatabase: join(runtime, 'demo.sqlite3'),
+        port: await freePort(),
+        healthTimeoutMs: 10_000,
+      }),
+      /Backend exited before becoming healthy \(code 3,/,
+    )
+    assert.ok(Date.now() - started < 5_000, 'early backend exit was not detected promptly')
+  } finally {
+    rmSync(runtime, { recursive: true, force: true })
+  }
+})
