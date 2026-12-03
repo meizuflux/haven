@@ -55,6 +55,20 @@ function sha256(value) {
   return createHash('sha256').update(value).digest('hex')
 }
 
+function gitState() {
+  const read = (args) => execFileSync('git', args, { cwd: REPO, encoding: 'utf8' }).trim()
+  try {
+    return {
+      head: read(['rev-parse', 'HEAD']),
+      branch: read(['branch', '--show-current']),
+      status: read(['status', '--porcelain']).split('\n').filter(Boolean),
+      source: 'working tree (committed content unless status is non-empty)',
+    }
+  } catch (error) {
+    return { head: 'unknown', branch: 'unknown', status: [], error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
 function assert(condition, message) {
   if (!condition) throw new Error(message)
 }
@@ -223,6 +237,8 @@ async function main() {
   mkdirSync(ARTIFACTS, { recursive: true })
   mkdirSync(dirname(DB), { recursive: true })
   for (const suffix of ['', '-wal', '-shm', '-journal']) rmSync(DB + suffix, { force: true })
+  const source = gitState()
+  log(`\nSource ${source.head} on ${source.branch}${source.status.length ? ` with ${source.status.length} uncommitted path(s)` : ' (clean)'}`)
 
   log('\n== Build ==')
   let frontendDist = join(BUILD, 'frontend')
@@ -459,6 +475,7 @@ async function main() {
 
     const report = {
       generated_at: new Date().toISOString(),
+      source,
       origin,
       backend_origin: backend.origin,
       database: DB,
@@ -485,6 +502,7 @@ async function main() {
   } catch (error) {
     const report = {
       generated_at: new Date().toISOString(),
+      source,
       failed: error instanceof Error ? error.message : String(error),
       origin,
       baseline: baseline.fingerprint,
