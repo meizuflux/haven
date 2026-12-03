@@ -1,0 +1,63 @@
+# Demo landing and single-tab shell
+
+The public demo has one landing page and one desktop tab with an operator view and a phone-sized
+resident view.
+
+## Routes
+
+| Path | What it serves |
+| --- | --- |
+| `/` | Landing page: one-sentence explanation, walkthrough steps, and the entry link. |
+| `/demo` | Redirects to `/demo/operator`. |
+| `/demo/operator` | Demo shell with the operator dashboard in a full-width frame. |
+| `/demo/resident` | Demo shell with the resident app in a 390px phone frame. |
+| `/dashboard/*` | The operator dashboard as its own document. Its router basename is `/dashboard`, so dashboard links stay under that prefix. |
+| `/resident/*` | The resident web build. In development, when the build is not mounted, this path shows a short setup message. |
+
+Old dashboard links such as `/families/family_0000` redirect to the same path under `/dashboard`.
+
+## Integration contract
+
+- The shell embeds `/dashboard/` and the resident URL in iframes. Both apps must be same-origin in
+  production so they share `localStorage`.
+- `VITE_DASHBOARD_URL` and `VITE_RESIDENT_URL` override the embedded URLs during development. The
+  production defaults are `/dashboard/` and `/resident/`.
+- The resident build must mount under `/resident/` and keep its assets and client routes nested
+  there. Expo's `experiments.baseUrl` is the expected place to configure this; the current export is
+  still rooted at `/`.
+- The shell never imports the data adapter, auth provider, or seed. The operator and resident apps
+  own their data and auth paths. The shell only supplies the two mounted frames and the shared origin.
+- Reset is a shell control. It dispatches `haven:demo-reset` on the parent window, posts the same
+  message to both frames, removes `haven*` keys from local and session storage as a fallback, then
+  reloads both frames. The data layer owns restoring the starting scenario.
+- Switching views changes the route and hides one frame with `hidden`; both frames stay mounted, so
+  dashboard navigation and resident scroll state survive the switch.
+- A page refresh reloads each frame from the shared demo state.
+
+## Local development
+
+```sh
+cd frontend
+npm install
+npm run dev
+```
+
+To show a separately running resident build in the phone frame:
+
+```sh
+cd app
+npx expo start --web --port 8081
+cd ../frontend
+VITE_RESIDENT_URL=http://127.0.0.1:8081/ npm run dev
+```
+
+Without the override the phone frame requests `/resident/`, which is where deployment mounts the
+resident build.
+
+## Checks
+
+```sh
+cd frontend
+npm run typecheck
+npm run build
+```
