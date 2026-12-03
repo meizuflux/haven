@@ -25,7 +25,7 @@ export function Journey({ rec, household }: {
   const distance = km(household, d);
   return (
     <View style={s.section} nativeID="journey">
-      <Heading>{rec.status === 'recommended' ? 'Your journey' : 'Journey to possible option'}</Heading>
+      <Heading>{rec.status === 'recommended' ? 'Your journey' : 'Journey to your assigned shelter'}</Heading>
       <View style={[s.panel, { gap: 16 }]}>
         <JourneyMap origin={household.location} destination={{ lat: d.shelter.lat, lng: d.shelter.lng, name: d.shelter.name }} />
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', columnGap: 16, rowGap: 4 }} aria-label="Map legend">

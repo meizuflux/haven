@@ -1,10 +1,12 @@
 // The main card: where to go, why it fits, availability, unresolved items, and one next action.
 // "Recommended", "availability reported", and "placement confirmed" stay separate statements.
+// The coordination plan's own reason, instructions and alerts are shown as guidance, not as proof
+// that the shelter is suitable.
 import React from 'react';
 import { ActivityIndicator, Text, View } from 'react-native';
 import { type } from '../../constants/theme';
 import { distanceKm } from '../../resident/api';
-import { STALE_AFTER_MINUTES } from '../../resident/rules';
+import { availabilityReport } from '../../resident/rules';
 import { ago, clock } from '../../resident/time';
 import type { Household, Recommendation as Rec, ShelterAssessment } from '../../resident/types';
 import { Icon } from './Icon';
@@ -38,12 +40,15 @@ export function Recommendation({ rec, household, now, updating, lastChange, onEd
     </InlineNotice>
   );
 
-  if (!rec.destination || rec.status !== 'recommended') {
-    return <View style={{ gap: 16 }}>{changed}<NoVerifiedDestination rec={rec} household={household} onMessage={onMessage} onEditNeeds={onEditNeeds} /></View>;
+  if (!rec.destination || rec.status === 'none') {
+    return <View style={{ gap: 16 }}>{changed}<NoDestination rec={rec} onMessage={onMessage} onEditNeeds={onEditNeeds} /></View>;
+  }
+
+  if (rec.status === 'unverified') {
+    return <View style={{ gap: 16 }}>{changed}<AssignedWithWarnings rec={rec} household={household} now={now} onMessage={onMessage} onEditNeeds={onEditNeeds} /></View>;
   }
 
   const d = rec.destination;
-  const unknowns = [...rec.householdUnknowns, ...d.unresolved];
   return (
     <View style={{ gap: 16 }} accessibilityLiveRegion="polite" aria-live="polite">
       {changed}
@@ -61,33 +66,178 @@ export function Recommendation({ rec, household, now, updating, lastChange, onEd
         </View>
 
         <View style={{ padding: 20, gap: 20 }}>
-          <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
-            <Stat icon="navigation" value={km(household, d)} label="straight-line distance" />
-            <Spaces assessment={d} household={household} />
-            <Stat icon="check-circle" value={`${d.checks.filter((x) => x.state === 'confirmed').length}/${d.checks.length}`} label="needs confirmed" tone={c.confirmed} />
-          </View>
+          <AssessmentStats assessment={d} household={household} />
 
           <View style={{ gap: 12 }}>
-            <Text style={s.secondary}>Recommended because it meets your household’s listed requirements.</Text>
-            {d.checks.length > 0 && (
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }} accessibilityRole="list">
-                {d.checks.map((x) => <NeedBadge key={x.requirement} glyph={NEED_VISUAL[x.requirement].glyph} label={NEED_VISUAL[x.requirement].short} state={x.state} detail={x.label} />)}
-              </View>
-            )}
+            <Text style={s.secondary}>The coordination plan recommends this shelter for your household.</Text>
+            <Checks assessment={d} />
           </View>
 
+          <PlanGuidance rec={rec} />
           <Freshness assessment={d} now={now} reserved={rec.reserved} />
-
-          {unknowns.length > 0 && (
-            <InlineNotice tone="attention" icon="help-circle" title="Still unknown">
-              <View style={{ gap: 2 }}>{unknowns.map((u) => <Text key={u} style={s.noticeBody}>{u}</Text>)}</View>
-              {onEditNeeds && rec.householdUnknowns.length > 0 && <LinkButton title="Answer now" icon="edit-2" onPress={onEditNeeds} />}
-            </InlineNotice>
-          )}
-
+          <Unknowns rec={rec} assessment={d} onEditNeeds={onEditNeeds} />
         </View>
       </View>
     </View>
+  );
+}
+
+/** A plan-assigned shelter that still has warnings: keep the real destination and say what is not confirmed. */
+function AssignedWithWarnings({ rec, household, now, onMessage, onEditNeeds }: {
+  rec: Rec; household: Household; now: number; onMessage: () => void; onEditNeeds?: () => void;
+}) {
+  const { c, s } = useDash();
+  const d = rec.destination;
+  if (!d) return null;
+  const alertCount = rec.guidance.alerts.length;
+  const critical = rec.guidance.alerts.some((a) => a.severity === 'critical');
+  return (
+    <View style={{ gap: 16 }} accessibilityLiveRegion="polite" aria-live="polite">
+      <View style={[s.panel, { padding: 0, gap: 0, overflow: 'hidden', borderColor: c.amber }]}>
+        <View style={{ backgroundColor: c.amberLight, paddingHorizontal: 20, paddingTop: 14, paddingBottom: 16, gap: 8 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between', gap: 12 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, alignSelf: 'center', backgroundColor: c.surface, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 4 }}>
+              <Icon name="alert-triangle" size={14} color={c.amber} />
+              <Text style={{ fontFamily: type.semibold, fontSize: 13, color: c.amber }}>Assigned shelter · needs confirmation</Text>
+            </View>
+            <ShelterArt width={92} />
+          </View>
+          <Text accessibilityRole="header" aria-level={2} style={[s.destination, { fontSize: 26, lineHeight: 32 }]}>{d.shelter.name}</Text>
+          <Text style={[s.secondary, { color: c.text }]}>{d.shelter.address}</Text>
+        </View>
+
+        <View style={{ padding: 20, gap: 20 }}>
+          <InlineNotice tone={critical ? 'critical' : 'attention'} icon="alert-triangle" title="Assigned, but not confirmed as suitable">
+            The coordination plan selected this shelter for your household. {alertCount > 0
+              ? `${critical ? 'A critical plan warning' : 'A plan warning'} means it is not confirmed as suitable.`
+              : 'The checks below do not confirm that it is suitable.'} Confirm support before you travel.
+          </InlineNotice>
+
+          <AssessmentStats assessment={d} household={household} />
+          <Checks assessment={d} />
+          <PlanGuidance rec={rec} />
+          <Freshness assessment={d} now={now} reserved={rec.reserved} />
+          <Unknowns rec={rec} assessment={d} onEditNeeds={onEditNeeds} />
+
+          <PlanActions onMessage={onMessage} onEditNeeds={onEditNeeds} />
+        </View>
+      </View>
+    </View>
+  );
+}
+
+/** The true no-match state: no destination was assigned, so do not imply one was selected. */
+function NoDestination({ rec, onMessage, onEditNeeds }: { rec: Rec; onMessage: () => void; onEditNeeds?: () => void }) {
+  const { c, s } = useDash();
+  const critical = rec.guidance.alerts.some((a) => a.severity === 'critical');
+  return (
+    <View style={[s.panel, { gap: 20, borderColor: critical ? c.red : c.amber }]} accessibilityLiveRegion="polite" aria-live="polite">
+      <View style={{ flexDirection: 'row', gap: 16, alignItems: 'center' }}>
+        <View style={{ width: 56, height: 56, borderRadius: 28, backgroundColor: critical ? c.redLight : c.amberLight, alignItems: 'center', justifyContent: 'center' }}>
+          <Icon name={critical ? 'alert-circle' : 'help-circle'} size={28} color={critical ? c.red : c.amber} />
+        </View>
+        <View style={{ flex: 1, gap: 2 }}>
+          <Text accessibilityRole="header" aria-level={2} style={[s.destination, { fontSize: 24, lineHeight: 30 }]}>No shelter is assigned right now</Text>
+          <Text style={s.secondary}>The coordination plan has not assigned a usable shelter to your household right now.</Text>
+        </View>
+      </View>
+
+      <PlanGuidance rec={rec} />
+
+      {rec.alternatives.length > 0 && (
+        <View style={{ gap: 8 }}>
+          <Text style={s.strong}>Shelters checked</Text>
+          {rec.alternatives.map(({ assessment: a, whyNot }) => {
+            const blocked = a.blockers.length > 0;
+            return (
+              <View key={a.shelter.id} style={{ flexDirection: 'row', gap: 12, padding: 12, borderRadius: 12, backgroundColor: c.cream }}>
+                <Icon name={blocked ? 'x-circle' : 'help-circle'} size={20} color={blocked ? c.red : c.amber} />
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={s.strong}>{a.shelter.name}</Text>
+                  <Text style={s.secondary}>{[...a.blockers, ...a.unresolved].join(' · ') || whyNot}</Text>
+                </View>
+              </View>
+            );
+          })}
+        </View>
+      )}
+
+      <PlanActions onMessage={onMessage} onEditNeeds={onEditNeeds} note="Keep following official instructions." />
+    </View>
+  );
+}
+
+/** Shared coordination actions for both no-destination and warned-assignment states. */
+function PlanActions({ onMessage, onEditNeeds, note }: { onMessage: () => void; onEditNeeds?: () => void; note?: string }) {
+  const { s } = useDash();
+  return (
+    <View style={{ gap: 8 }}>
+      <Action title="Message the coordination desk" icon="message-circle" onPress={onMessage} />
+      {onEditNeeds && <LinkButton title="Review household needs" icon="edit-2" onPress={onEditNeeds} />}
+      {note && <Text style={s.secondary}>{note}</Text>}
+    </View>
+  );
+}
+
+/** Backend-selected guidance. Kept visually separate from the app's own fit checks. */
+function PlanGuidance({ rec }: { rec: Rec }) {
+  const { c, s } = useDash();
+  const { reason, instructions, alerts } = rec.guidance;
+  return (
+    <View style={{ gap: 10, borderTopWidth: 1, borderTopColor: c.border, paddingTop: 16 }}>
+      <Text style={s.strong}>Coordination plan guidance</Text>
+      {reason.length > 0 && <Text style={s.body}>{reason}</Text>}
+      {alerts.map((alert, index) => (
+        <InlineNotice key={`${alert.code}-${index}`} tone={alert.severity === 'critical' ? 'critical' : 'attention'}
+          icon={alert.severity === 'critical' ? 'alert-circle' : 'alert-triangle'}
+          title={alert.severity === 'critical' ? 'Critical plan alert' : 'Plan alert'}>
+          <Text style={s.noticeBody}>{alert.message}</Text>
+        </InlineNotice>
+      ))}
+      {instructions.length > 0 && (
+        <View style={{ gap: 6 }}>
+          <Text style={s.strong}>What the plan asks you to do</Text>
+          {instructions.map((line) => (
+            <View key={line} style={{ flexDirection: 'row', gap: 8, alignItems: 'flex-start' }}>
+              <Icon name="arrow-right" size={16} color={c.green} />
+              <Text style={[s.noticeBody, { flex: 1 }]}>{line}</Text>
+            </View>
+          ))}
+        </View>
+      )}
+    </View>
+  );
+}
+
+function AssessmentStats({ assessment, household }: { assessment: ShelterAssessment; household: Household }) {
+  const { c } = useDash();
+  return (
+    <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+      <Stat icon="navigation" value={km(household, assessment)} label="straight-line distance" />
+      <Spaces assessment={assessment} household={household} />
+      <Stat icon="check-circle" value={`${assessment.checks.filter((x) => x.state === 'confirmed').length}/${assessment.checks.length}`} label="needs confirmed" tone={c.confirmed} />
+    </View>
+  );
+}
+
+function Checks({ assessment }: { assessment: ShelterAssessment }) {
+  if (!assessment.checks.length) return null;
+  return (
+    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }} accessibilityRole="list">
+      {assessment.checks.map((x) => <NeedBadge key={x.requirement} glyph={NEED_VISUAL[x.requirement].glyph} label={NEED_VISUAL[x.requirement].short} state={x.state} detail={x.label} />)}
+    </View>
+  );
+}
+
+function Unknowns({ rec, assessment, onEditNeeds }: { rec: Rec; assessment: ShelterAssessment; onEditNeeds?: () => void }) {
+  const { s } = useDash();
+  const unknowns = [...rec.householdUnknowns, ...assessment.unresolved];
+  if (!unknowns.length) return null;
+  return (
+    <InlineNotice tone="attention" icon="help-circle" title="Still unknown">
+      <View style={{ gap: 2 }}>{unknowns.map((u) => <Text key={u} style={s.noticeBody}>{u}</Text>)}</View>
+      {onEditNeeds && rec.householdUnknowns.length > 0 && <LinkButton title="Answer now" icon="edit-2" onPress={onEditNeeds} />}
+    </InlineNotice>
   );
 }
 
@@ -103,58 +253,18 @@ function Spaces({ assessment, household }: { assessment: ShelterAssessment; hous
 /** When availability was reported, and that nothing is a confirmed placement. */
 function Freshness({ assessment, now, reserved }: { assessment: ShelterAssessment; now: number; reserved: boolean }) {
   const { s } = useDash();
-  const at = assessment.shelter.spacesReportedAt;
-  const stale = now - at > STALE_AFTER_MINUTES;
+  const report = availabilityReport(assessment, now);
   return (
     <View style={{ gap: 4 }}>
-      <StatusLabel tone={stale ? 'attention' : 'neutral'} icon="clock">
-        Availability reported {clock(at)} ({ago(now, at)}){stale ? ' · may be out of date' : ''}
-      </StatusLabel>
+      {report && (
+        <StatusLabel tone={report.stale ? 'attention' : 'neutral'} icon="clock">
+          Availability reported {clock(report.at)} ({ago(now, report.at)}){report.stale ? ' · may be out of date' : ''}
+        </StatusLabel>
+      )}
       {reserved
         ? <StatusLabel tone="neutral" icon="info">Space counted for you in the coordinators’ plan. Placement not confirmed.</StatusLabel>
         : <StatusLabel tone="neutral" icon="info">Placement not confirmed. No space is reserved.</StatusLabel>}
-      {stale && <Text style={[s.secondary, { paddingLeft: 24 }]}>Check again before you leave.</Text>}
-    </View>
-  );
-}
-
-function NoVerifiedDestination({ rec, household, onMessage, onEditNeeds }: { rec: Rec; household: Household; onMessage: () => void; onEditNeeds?: () => void }) {
-  const { c, s } = useDash();
-  const possible = rec.status === 'unverified' ? rec.destination : null;
-  const all = [...(possible ? [possible] : []), ...rec.alternatives.map((a) => a.assessment)];
-  return (
-    <View style={[s.panel, { gap: 20, borderColor: c.amber }]} accessibilityLiveRegion="polite" aria-live="polite">
-      <View style={{ flexDirection: 'row', gap: 16, alignItems: 'center' }}>
-        <View style={{ width: 56, height: 56, borderRadius: 28, backgroundColor: c.amberLight, alignItems: 'center', justifyContent: 'center' }}>
-          <Icon name="help-circle" size={28} color={c.amber} />
-        </View>
-        <View style={{ flex: 1, gap: 2 }}>
-          <Text accessibilityRole="header" aria-level={2} style={[s.destination, { fontSize: 24, lineHeight: 30 }]}>No verified suitable destination right now</Text>
-          <Text style={s.secondary}>No shelter is confirmed to meet all your needs.</Text>
-        </View>
-      </View>
-
-      <View style={{ gap: 8 }}>
-        {all.map((a) => {
-          const blocked = a.blockers.length > 0;
-          return (
-            <View key={a.shelter.id} style={{ flexDirection: 'row', gap: 12, padding: 12, borderRadius: 12, backgroundColor: c.cream }}>
-              <Icon name={blocked ? 'x-circle' : 'help-circle'} size={20} color={blocked ? c.red : c.amber} />
-              <View style={{ flex: 1, gap: 2 }}>
-                <Text style={s.strong}>{a.shelter.name}{a === possible ? ' · possible option' : ''}</Text>
-                <Text style={s.secondary}>{[...a.blockers, ...a.unresolved].join(' · ') || 'Not chosen by the coordinators’ plan'}</Text>
-                {a === possible && <Text style={s.secondary}>{km(household, a)} away (straight line)</Text>}
-              </View>
-            </View>
-          );
-        })}
-      </View>
-
-      <View style={{ gap: 8 }}>
-        <Action title="Message the coordination desk" icon="message-circle" onPress={onMessage} />
-        {onEditNeeds && <LinkButton title="Review household needs" icon="edit-2" onPress={onEditNeeds} />}
-        <Text style={s.secondary}>Keep following official instructions.</Text>
-      </View>
+      {report?.stale && <Text style={[s.secondary, { paddingLeft: 24 }]}>Check again before you leave.</Text>}
     </View>
   );
 }

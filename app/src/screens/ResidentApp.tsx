@@ -12,7 +12,7 @@ import { Composer } from '../components/resident/Updates';
 import { type } from '../constants/theme';
 import { useAuth } from '../hooks/useAuth';
 import { useResident } from '../resident/provider';
-import { STALE_AFTER_MINUTES } from '../resident/rules';
+import { availabilityReport } from '../resident/rules';
 import type { Household } from '../resident/types';
 
 type Tab = 'plan' | 'prepare' | 'updates' | 'messages' | 'household';
@@ -57,7 +57,8 @@ function Main() {
   };
   const rec = view.recommendation;
   const d = rec.destination;
-  const stale = state.online && !!d && view.now - d.shelter.spacesReportedAt > STALE_AFTER_MINUTES;
+  const availability = d ? availabilityReport(d, view.now) : null;
+  const stale = state.online && !!availability?.stale;
   const editNeeds = () => { setTab('household'); setEditing(true); };
 
   const panes: Record<Tab, React.ReactNode> = {
@@ -83,7 +84,7 @@ function Main() {
           // Panes stay mounted so drafts, scroll position and the map survive tab switches.
           <View key={t.id} role="tabpanel" aria-label={t.label} style={{ flex: 1, display: tab === t.id ? 'flex' : 'none' }}>
             <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 32, gap: 16 }} keyboardShouldPersistTaps="handled">
-              <ConnectionBanner online={state.online} savedAt={state.saved?.now ?? view.now} stale={stale} staleSince={d?.shelter.spacesReportedAt ?? null} />
+              <ConnectionBanner online={state.online} savedAt={state.saved?.now ?? view.now} stale={stale} staleSince={availability?.at ?? null} />
               {panes[t.id]}
             </ScrollView>
             {t.id === 'messages' && <Composer sending={state.messages.some((m) => m.state === 'sending')} onSend={(body) => ready.sendMessage(body)} />}
