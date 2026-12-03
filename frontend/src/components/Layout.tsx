@@ -93,6 +93,11 @@ export default function Layout() {
               {hurricane ? `${hurricane.name} · Cat ${hurricane.category}` : 'Hurricane'} · Evacuation active
             </span>
           )}
+          {phase === 'unavailable' && (
+            <span className="hx-status is-unavailable" role="status">
+              <i aria-hidden="true" />Status unavailable<span className="sub"> · Hurricane status could not be loaded</span>
+            </span>
+          )}
           <span className="spacer" />
           <button className="hx-sync" onClick={() => d.refresh()} title="Refresh now"><RefreshCw size={13} /> Synced {d.lastSync ? timeAgo(d.lastSync) : '…'}</button>
           {phase === 'peace' && <button className="btn btn-danger" onClick={() => setDialog('initiate')}><CloudLightning size={14} /> Initiate hurricane</button>}

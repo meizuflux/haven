@@ -123,6 +123,9 @@ export default function EvacuationPreview() {
               : <button className="btn btn-primary" onClick={() => setRun('running')} disabled={!preview || run === 'running'}><Play size={13} /> {run === 'running' ? 'Running…' : 'Run preview'}</button>}
             {phase === 'peace' && <button className="btn btn-danger" onClick={() => setInitiating(true)}><CloudLightning size={14} /> Initiate hurricane</button>}
           </div>
+          {phase === 'unavailable' && (
+            <span className="small" style={{ color: 'var(--red)' }} role="alert">Hurricane status unavailable; initiation is disabled until a status refresh succeeds.</span>
+          )}
           <span className="small muted">Simulation · straight-line paths, not routes</span>
         </div>
 

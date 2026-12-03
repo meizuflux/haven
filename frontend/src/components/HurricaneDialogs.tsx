@@ -1,18 +1,22 @@
 import { useState, type FormEvent } from 'react'
 import { useData } from '../data'
-import type { HurricanePhase } from '../api/types'
+import type { HurricanePhaseState } from '../lib/hurricane'
 import { errorMessage } from '../lib/ops'
 import { Modal } from './ui'
 
-// null while the first load is in flight; peace if the server has no status.
-export function useHurricanePhase(): HurricanePhase | null {
-  const d = useData()
-  if (d.hurricane) return d.hurricane.phase
-  return d.loaded ? 'peace' : null
+// null while the first status request is in flight; 'unavailable' when the
+// latest request failed. Only a successful response can mean peace or active.
+export function useHurricanePhase(): HurricanePhaseState | null {
+  return useData().hurricanePhase
 }
+
+const STATUS_CHECKING = 'Hurricane status is still loading. Try again in a moment.'
+const STATUS_UNAVAILABLE = 'Hurricane status is unavailable. Refresh the dashboard before changing the hurricane.'
 
 export function InitiateHurricaneDialog({ onClose }: { onClose: () => void }) {
   const d = useData()
+  const phase = useHurricanePhase()
+  const canInitiate = phase === 'peace'
   const [name, setName] = useState('Hurricane Delia')
   const [category, setCategory] = useState(4)
   const [pending, setPending] = useState(false)
@@ -20,6 +24,7 @@ export function InitiateHurricaneDialog({ onClose }: { onClose: () => void }) {
 
   async function submit(e: FormEvent) {
     e.preventDefault()
+    if (!canInitiate) return setError(phase === 'unavailable' ? STATUS_UNAVAILABLE : STATUS_CHECKING)
     const trimmed = name.trim()
     if (!trimmed || trimmed.length > 60) return setError('Enter a hurricane name of 1 to 60 characters.')
     setPending(true)
@@ -49,10 +54,14 @@ export function InitiateHurricaneDialog({ onClose }: { onClose: () => void }) {
           </label>
         </div>
         <p className="muted">Publishes a critical evacuation broadcast and every household's personalized shelter assignment.</p>
+        {phase === 'unavailable' && <p className="notice notice-error" role="alert">{STATUS_UNAVAILABLE}</p>}
+        {phase === 'active' && <p className="notice notice-error" role="alert">A hurricane is already active.</p>}
         {error && <p className="notice notice-error" role="alert">{error}</p>}
         <div className="hx-form-actions">
           <button type="button" className="btn" onClick={onClose} disabled={pending}>Cancel</button>
-          <button type="submit" className="btn btn-danger" disabled={pending}>{pending ? 'Initiating…' : 'Initiate'}</button>
+          <button type="submit" className="btn btn-danger" disabled={pending || !canInitiate}>
+            {pending ? 'Initiating…' : phase === 'unavailable' ? 'Status unavailable' : canInitiate ? 'Initiate' : 'Checking status…'}
+          </button>
         </div>
       </form>
     </Modal>
@@ -61,10 +70,13 @@ export function InitiateHurricaneDialog({ onClose }: { onClose: () => void }) {
 
 export function ResetHurricaneDialog({ onClose }: { onClose: () => void }) {
   const d = useData()
+  const phase = useHurricanePhase()
+  const canReset = phase === 'active'
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   async function confirm() {
+    if (!canReset) return setError(phase === 'unavailable' ? STATUS_UNAVAILABLE : 'No hurricane is active.')
     setPending(true)
     setError(null)
     try {
@@ -80,10 +92,14 @@ export function ResetHurricaneDialog({ onClose }: { onClose: () => void }) {
     <Modal title="Stop disaster" onClose={() => !pending && onClose()}>
       <div className="hx-form">
         <p>This ends the hurricane, removes the demo's evacuation broadcast and its activity, and returns the dashboard to peace. Household profiles and shelters are kept.</p>
+        {phase === 'unavailable' && <p className="notice notice-error" role="alert">{STATUS_UNAVAILABLE}</p>}
+        {phase === 'peace' && <p className="notice notice-error" role="alert">No hurricane is active.</p>}
         {error && <p className="notice notice-error" role="alert">{error}</p>}
         <div className="hx-form-actions">
           <button type="button" className="btn" onClick={onClose} disabled={pending}>Cancel</button>
-          <button type="button" className="btn btn-primary" onClick={confirm} disabled={pending}>{pending ? 'Stopping…' : 'Stop disaster'}</button>
+          <button type="button" className="btn btn-primary" onClick={confirm} disabled={pending || !canReset}>
+            {pending ? 'Stopping…' : phase === 'unavailable' ? 'Status unavailable' : canReset ? 'Stop disaster' : 'Checking status…'}
+          </button>
         </div>
       </div>
     </Modal>

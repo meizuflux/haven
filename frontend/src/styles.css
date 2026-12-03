@@ -434,6 +434,8 @@ body { background: #121b25; color-scheme: dark; }
 .hx-status.is-peace i { background: var(--green); }
 .hx-status.is-active { color: var(--red); background: var(--red-soft); }
 .hx-status.is-active i { background: var(--red); animation: hx-pulse 1.4s ease-out infinite; }
+.hx-status.is-unavailable { color: var(--amber); background: var(--amber-soft); }
+.hx-status.is-unavailable i { background: var(--amber); }
 @keyframes hx-pulse { 0% { box-shadow: 0 0 0 0 rgb(242 97 94 / 60%); } 100% { box-shadow: 0 0 0 9px rgb(242 97 94 / 0%); } }
 .hx-evac-controls { top: 16px; left: 16px; right: 16px; width: fit-content; max-width: calc(100% - 32px); padding: 11px 14px; display: grid; gap: 7px; }
 .hx-evac-controls .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
