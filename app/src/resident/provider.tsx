@@ -1,15 +1,18 @@
-// Loads the signed-in household's plan from the Haven backend and keeps it fresh. The backend's
-// allocation plan decides the destination. Checklist ticks and the local copy of sent
-// messages are stored on this device.
+// Loads the predefined demo household from the seeded demo API and layers this browser's edits on
+// top. The scenario's allocation plan decides the destination. Checklist ticks and the local copy of
+// sent messages are stored on this device.
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { z } from 'zod';
 import { useAuth } from '../hooks/useAuth';
-import { http } from '../services/api/client';
-import { ApiError } from '../services/api/http';
-import { cache } from '../storage/cache';
 import {
-  broadcastsFromUpdates, disasterSchema, familyPatch, familySchema, householdFromFamily, instructionFromUpdates,
-  hurricaneSchema, planSchema, recommendationFromPlan, shelterFromApi, shelterSchema, updateSchema,
+  addReport, DEMO_RESIDENT_ID, getOverlay, getResetAt, mergeFamilies, mergeHurricane, mergePlans,
+  mergeShelters, mergeUpdates, subscribeDemo, updateFamily,
+} from '../demo/store';
+import { z } from 'zod';
+import { cache } from '../storage/cache';
+import { http } from '../services/api/client';
+import {
+  broadcastsFromUpdates, disasterSchema, familyPatch, familySchema, householdFromFamily, hurricaneSchema, instructionFromUpdates,
+  planSchema, recommendationFromPlan, shelterFromApi, shelterSchema, updateSchema,
   type ApiDisaster, type ApiFamily, type ApiHurricane, type ApiPlan, type ApiShelter, type ApiUpdate,
 } from './api';
 import { checklistAfterSync, preparationSteps, type Step } from './checklist';
@@ -17,11 +20,10 @@ import { describeChange } from './rules';
 import { localMinute } from './time';
 import type { Broadcast, Household, Message, OfficialInstruction, Recommendation, Shelter, SystemNotice } from './types';
 
-const POLL_MS = 30000;
-const meSchema = z.object({ id: z.string(), role: z.string(), family_id: z.string().nullable() });
+const REFRESH_MS = 30000;
 const enc = encodeURIComponent;
 
-/** What the resident sees. While offline, the last good snapshot is shown instead of live data. */
+/** What the resident sees. */
 export interface View {
   now: number;
   household: Household;
@@ -45,13 +47,13 @@ interface Ready {
   state: ResidentState;
   view: View;
   steps: Step[];
-  /** True while household changes are being saved and the plan regenerated. */
+  /** True while household changes are being saved. */
   updating: boolean;
   disasterName: string;
   lastSync: number | null;
   toggleStep: (id: string) => void;
   sendMessage: (body: string, retryId?: string) => void;
-  /** Resolves once the backend has saved the household and regenerated the plan; rejects otherwise. */
+  /** Resolves once the household edit is saved in this browser; rejects otherwise. */
   saveHousehold: (h: Household) => Promise<void>;
   signOut: () => void;
 }
@@ -64,23 +66,32 @@ interface Local { checked: string[]; hurricane?: ApiHurricane; messages: Message
 
 const Context = createContext<ResidentContext | null>(null);
 
-async function listDisasters() { return (await http('/api/disasters', z.object({ disasters: z.array(disasterSchema) }))).disasters; }
-async function listShelters(disasterId: string) { return (await http('/api/shelters?disaster_id=' + enc(disasterId), z.object({ shelters: z.array(shelterSchema) }))).shelters; }
+const zDisasters = z.object({ disasters: z.array(disasterSchema) });
+const zShelters = z.object({ shelters: z.array(shelterSchema) });
+const zUpdates = z.object({ updates: z.array(updateSchema) });
+
+async function listDisasters() { return (await http('/api/disasters', zDisasters)).disasters; }
 
 async function fetchAll(): Promise<Data | null> {
-  const me = await http('/api/me', meSchema);
-  if (!me.family_id) return null;
-  const family = await http('/api/families/' + enc(me.family_id), familySchema);
+  const family = await http('/api/demo/families/' + enc(DEMO_RESIDENT_ID), familySchema);
   const [disasters, shelters, plan, updates, hurricane] = await Promise.all([
     listDisasters(),
-    listShelters(family.disaster_id),
-    http('/api/families/' + enc(family.id) + '/plan', planSchema),
-    http('/api/disasters/' + enc(family.disaster_id) + '/updates', z.object({ updates: z.array(updateSchema) })).then((r) => r.updates),
+    http('/api/shelters?disaster_id=' + enc(family.disaster_id), zShelters).then((r) => r.shelters),
+    http('/api/demo/families/' + enc(family.id) + '/plan', planSchema),
+    http('/api/disasters/' + enc(family.disaster_id) + '/updates', zUpdates).then((r) => r.updates),
     http('/api/disasters/' + enc(family.disaster_id) + '/hurricane', hurricaneSchema),
   ]);
-  const disaster = disasters.find((d) => d.id === family.disaster_id)
+  const overlay = getOverlay();
+  const disaster = disasters.find((item) => item.id === family.disaster_id)
     ?? { id: family.disaster_id, type: 'Disaster', name: 'Active emergency', status: 'active', affected_area: 'your area', updated_at: family.updated_at };
-  return { family, disaster, hurricane, shelters, plan, updates };
+  return {
+    family: mergeFamilies([family], overlay)[0] ?? family,
+    disaster,
+    hurricane: mergeHurricane(hurricane, overlay),
+    shelters: mergeShelters(shelters, overlay),
+    plan: mergePlans([plan], overlay)[0] ?? plan,
+    updates: mergeUpdates(updates, overlay),
+  };
 }
 
 function snapshot(s: ResidentState): View {
@@ -115,6 +126,7 @@ export function ResidentProvider({ children }: { children: React.ReactNode }) {
   const [lastSync, setLastSync] = useState<number | null>(null);
   const data = useRef<Data | null>(null);
   const local = useRef<Local>({ checked: [], messages: [] });
+  const resetMark = useRef<string | undefined>(getResetAt());
   const signOut = useCallback(() => { void auth.signOut(); }, [auth]);
 
   const localKey = (familyId: string) => `resident:${familyId}`;
@@ -126,14 +138,23 @@ export function ResidentProvider({ children }: { children: React.ReactNode }) {
     try {
       const next = await fetchAll();
       if (!next) { setPhase('setup'); return; }
+      const resetAt = getResetAt();
+      const didReset = !!resetAt && resetAt !== resetMark.current;
+      if (didReset) {
+        resetMark.current = resetAt;
+        local.current = { checked: [], messages: [] };
+        void cache.remove(localKey(next.family.id)).catch(() => {});
+      }
       if (!data.current || data.current.family.id !== next.family.id) {
         const saved = await cache.get<Local>(localKey(next.family.id)).catch(() => null);
-        local.current = {
-          checked: saved?.checked ?? [],
-          hurricane: saved?.hurricane,
-          // A send interrupted by a reload is shown as failed so it can be retried.
-          messages: (saved?.messages ?? []).map((m) => (m.state === 'sending' ? { ...m, state: 'failed' } : m)),
-        };
+        if (saved) {
+          local.current = {
+            checked: saved.checked ?? [],
+            hurricane: saved.hurricane,
+            // A send interrupted by a reload is shown as failed so it can be retried.
+            messages: (saved.messages ?? []).map((m) => (m.state === 'sending' ? { ...m, state: 'failed' } : m)),
+          };
+        }
       }
       local.current = {
         ...local.current,
@@ -142,23 +163,21 @@ export function ResidentProvider({ children }: { children: React.ReactNode }) {
       };
       data.current = next;
       persist();
-      setState((prev) => build(next, local.current, prev, title));
+      setState((prev) => build(next, local.current, didReset ? null : prev, title));
       setError(null);
       setLastSync(Date.now());
       setPhase('ready');
     } catch (e) {
-      if (e instanceof ApiError && e.status === 401) { signOut(); return; }
       setError(errorText(e));
-      // Keep showing the last good data, clearly marked as saved, instead of failing the page.
-      setState((prev) => (prev ? { ...prev, online: false, saved: prev.saved ?? snapshot(prev) } : prev));
       setPhase((p) => (p === 'loading' ? 'error' : p));
     }
-  }, [signOut, persist]);
+  }, [persist]);
 
   useEffect(() => {
     void sync();
-    const timer = setInterval(() => { void sync(); }, POLL_MS);
-    return () => clearInterval(timer);
+    const unsubscribe = subscribeDemo(() => { void sync(); });
+    const timer = setInterval(() => { void sync(); }, REFRESH_MS);
+    return () => { unsubscribe(); clearInterval(timer); };
   }, [sync]);
 
   const toggleStep = useCallback((id: string) => {
@@ -173,8 +192,8 @@ export function ResidentProvider({ children }: { children: React.ReactNode }) {
     if (!family) throw new Error('Household not loaded yet');
     setUpdating(true);
     try {
-      await http('/api/families/' + enc(family.id), familySchema, { method: 'PATCH', body: familyPatch(household, family) });
-      await http('/api/families/' + enc(family.id) + '/plan/generate', planSchema, { method: 'POST' });
+      const patch = familyPatch(household, family);
+      await updateFamily(family.id, family, { adults: patch.adults, children: patch.children, needs: patch.needs, resources: patch.resources });
       await sync('Household needs updated');
     } finally { setUpdating(false); }
   }, [sync]);
@@ -192,32 +211,16 @@ export function ResidentProvider({ children }: { children: React.ReactNode }) {
     };
     const sending: Message = existing ? { ...existing, state: 'sending' } : { id, body, at: localMinute(Date.now()), state: 'sending' };
     put(sending);
-    // Sent to coordinators as a help report; the id makes retries idempotent.
-    void http('/api/families/' + enc(family.id) + '/reports', z.object({ id: z.string() }), {
-      method: 'POST', body: { type: 'need_help', message: sending.body, location: family.location, client_request_id: id },
+    // The overlay keeps the help request for the operator's report queue; the id makes retries idempotent.
+    void addReport({
+      id: `report-${id}`, family_id: family.id, type: 'need_help', message: sending.body,
+      location: family.location, status: 'received', client_request_id: id, created_at: new Date().toISOString(),
     }).then(() => put({ ...sending, state: 'sent' }), () => put({ ...sending, state: 'failed' }));
   }, [persist]);
 
-  const createHousehold = useCallback(async (h: Household) => {
-    const disaster = (await listDisasters())[0];
-    if (!disaster) throw new Error('No active emergency is listed by the service');
-    const shelters = await listShelters(disaster.id);
-    // Golden Gate Estates resident demo household location (or centre of shelters).
-    const lat = disaster.id === 'golden_gate_hurricane'
-      ? 26.31402411
-      : shelters.reduce((t, s) => t + s.location.latitude, 0) / Math.max(1, shelters.length);
-    const lng = disaster.id === 'golden_gate_hurricane'
-      ? -81.58765271
-      : shelters.reduce((t, s) => t + s.location.longitude, 0) / Math.max(1, shelters.length);
-    const patch = familyPatch(h, null);
-    await http('/api/families', familySchema, {
-      method: 'POST',
-      body: { disaster_id: disaster.id, adults: patch.adults, children: patch.children, location: { latitude: lat, longitude: lng },
-        needs: { ...patch.needs, immediate_medication: false, medical_notes: null }, resources: patch.resources },
-    });
-    setPhase('loading');
-    await sync();
-  }, [sync]);
+  const createHousehold = useCallback(async (_h: Household) => {
+    throw new Error('The seeded demo already has a household. Reset the demo to restore it.');
+  }, []);
 
   const retry = useCallback(() => { setPhase('loading'); void sync(); }, [sync]);
 

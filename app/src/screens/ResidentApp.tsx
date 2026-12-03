@@ -132,7 +132,7 @@ function Status({ error, onRetry, onSignOut }: { error: string | null; onRetry: 
           <Text accessibilityRole="header" style={s.h2}>Can’t load your plan</Text>
           <Text style={s.body}>{error}</Text>
           <Action title="Try again" icon="refresh-cw" onPress={onRetry} />
-          <LinkButton title="Sign out" icon="log-out" tone="neutral" onPress={onSignOut} />
+          <LinkButton title="Reset demo" icon="rotate-cw" tone="neutral" onPress={onSignOut} />
         </View>
       ) : (
         <><ActivityIndicator color={c.green} size="large" /><Text style={s.secondary}>Loading your household plan…</Text></>
@@ -157,7 +157,7 @@ function Setup({ onCreate, onSignOut }: { onCreate: (h: Household) => Promise<vo
         <Text accessibilityRole="header" style={s.h2}>Set up your household</Text>
         <Text style={s.body}>Tell us who’s with you and what you need to get a shelter recommendation.</Text>
         {busy && <ActivityIndicator color={c.green} />}
-        <LinkButton title="Sign out" icon="log-out" tone="neutral" onPress={onSignOut} />
+        <LinkButton title="Reset demo" icon="rotate-cw" tone="neutral" onPress={onSignOut} />
       </View>
       <SetupSheet visible={!busy} household={draft} error={error} onSignOut={onSignOut}
         onSave={(h) => { setDraft(h); setBusy(true); setError(null); onCreate(h).catch((e) => { setError(e instanceof Error ? e.message : 'Something went wrong'); setBusy(false); }); }} />

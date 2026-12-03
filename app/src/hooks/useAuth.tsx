@@ -1,12 +1,10 @@
-﻿// Family account session: restores a saved token, signs in or registers, and signs out.
-import React, { createContext, useContext, useEffect, useState } from 'react';
-import { z } from 'zod';
-import { http } from '../services/api/client';
+﻿// Anonymous demo session: the resident app enters as the predefined household in the seeded demo
+// API. Reads use the public read-only demo routes; all visitor edits stay in the browser overlay.
+import React, { createContext, useContext, useEffect } from 'react';
+import { resetDemo } from '../demo/store';
 import { session } from '../services/api/session';
 
-const userSchema = z.object({ id: z.string(), role: z.enum(['family', 'operator']), family_id: z.string().nullable() });
-const loginSchema = z.object({ access_token: z.string(), expires_at: z.string(), user: userSchema });
-type User = z.infer<typeof userSchema>;
+type User = { id: string; role: 'family' | 'operator'; family_id: string | null };
 
 interface Auth {
   user: User | null;
@@ -14,50 +12,24 @@ interface Auth {
   error: string;
   authenticate: (email: string, password: string, register: boolean) => Promise<void>;
   signOut: () => Promise<void>;
+  resetDemo: () => Promise<void>;
 }
 
-const AuthContext = createContext<Auth>({ user: null, ready: false, error: '', authenticate: async () => {}, signOut: async () => {} });
+const DEMO_RESIDENT: User = { id: 'demo-resident', role: 'family', family_id: 'family_0062' };
+const AuthContext = createContext<Auth>({
+  user: DEMO_RESIDENT, ready: true, error: '',
+  authenticate: async () => {}, signOut: async () => {}, resetDemo: async () => {},
+});
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
-  const [ready, setReady] = useState(false);
-  const [error, setError] = useState('');
+  // Public demo reads need no bearer token; drop any token left by an earlier live-API build.
+  useEffect(() => { void session.setToken(null); }, []);
 
-  useEffect(() => {
-    let live = true;
-    void (async () => {
-      try {
-        if (await session.getToken()) {
-          const me = await http('/api/me', userSchema);
-          if (me.role !== 'family') throw new Error('Use a family account in this app.');
-          if (live) setUser(me);
-        }
-      } catch (e) {
-        await session.setToken(null);
-        if (live) setError(e instanceof Error ? e.message : 'Please sign in again.');
-      } finally {
-        if (live) setReady(true);
-      }
-    })();
-    return () => { live = false; };
-  }, []);
-
-  async function authenticate(email: string, password: string, register: boolean) {
-    setError('');
-    const body = { email: email.trim(), password };
-    if (register) await http('/api/auth/register', z.object({ user_id: z.string(), role: z.literal('family') }), { method: 'POST', body });
-    const login = await http('/api/auth/login', loginSchema, { method: 'POST', body });
-    if (login.user.role !== 'family') throw new Error('Use a family account in this app.');
-    await session.setToken(login.access_token);
-    setUser(login.user);
+  async function reset() {
+    resetDemo();
   }
 
-  async function signOut() {
-    try { await http('/api/auth/logout', z.null(), { method: 'POST' }); }
-    finally { await session.setToken(null); setUser(null); }
-  }
-
-  return <AuthContext.Provider value={{ user, ready, error, authenticate, signOut }}>{children}</AuthContext.Provider>;
+  return <AuthContext.Provider value={{ user: DEMO_RESIDENT, ready: true, error: '', authenticate: reset, signOut: reset, resetDemo: reset }}>{children}</AuthContext.Provider>;
 }
 
 export const useAuth = () => useContext(AuthContext);

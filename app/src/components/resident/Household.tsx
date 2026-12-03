@@ -146,7 +146,7 @@ export function SetupSheet({ visible, household, onSave, onSignOut, error }: { v
           </ScrollView>
           <View style={{ padding: 20, paddingTop: 12, gap: 4, borderTopWidth: 1, borderTopColor: c.border }}>
             <Action title="Create household" icon="check" onPress={() => onSave(draft)} />
-            <LinkButton title="Sign out" icon="log-out" tone="neutral" onPress={onSignOut} />
+            <LinkButton title="Reset demo" icon="rotate-cw" tone="neutral" onPress={onSignOut} />
           </View>
         </View>
       </View>

@@ -129,7 +129,7 @@ export function HouseholdPane({ household, rec, online, editing, onEditing, onSa
             <Text style={s.secondary}>{emergency}</Text>
           </View>
         </View>
-        <LinkButton title="Sign out" icon="log-out" tone="neutral" onPress={onSignOut} />
+        <LinkButton title="Reset demo" icon="rotate-cw" tone="neutral" onPress={onSignOut} />
       </View>
       {saved && !editing && (
         <InlineNotice tone="confirmed" icon="check-circle" title="Saved"
