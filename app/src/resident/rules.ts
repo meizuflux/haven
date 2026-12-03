@@ -49,6 +49,13 @@ export function householdSize(h: Household) {
   return h.adults + h.children;
 }
 
+/** Availability timing is only meaningful when a space count was actually reported. */
+export function availabilityReport(assessment: ShelterAssessment, now: number) {
+  if (assessment.shelter.spaces === null) return null;
+  const at = assessment.shelter.spacesReportedAt;
+  return { at, stale: now - at > STALE_AFTER_MINUTES };
+}
+
 /** Household-side answers of "Not sure" that affect which shelters fit. */
 export function householdUnknowns(h: Household): string[] {
   const out: string[] = [];

@@ -133,9 +133,12 @@ export function recommendationFromPlan(plan: ApiPlan, h: Household, shelters: Sh
   let destination: ShelterAssessment | null = null;
   if (plan.status === 'recommended' && plan.shelter) {
     const listed = all.find((a) => a.shelter.id === plan.shelter!.id);
-    destination = listed ?? assess(h, shelterFromApi({
+    const fromPlan = shelterFromApi({
       ...plan.shelter, disaster_id: plan.disaster_id, capacity: { total_people: 0, available_people: 0 }, updated_at: plan.updated_at,
-    }));
+    });
+    // The plan does not carry available capacity. Only an explicit full status is known to be zero;
+    // an open shelter missing from the list must not be reported as full.
+    destination = listed ?? assess(h, plan.shelter.status === 'full' ? fromPlan : { ...fromPlan, spaces: null });
   }
   const mismatch = plan.alerts.some((a) => a.severity === 'critical' || a.code === 'shelter_needs_mismatch' || a.code === 'shelter_capacity_overflow');
   const status: Recommendation['status'] = !destination ? 'none' : mismatch || destination.blockers.length > 0 ? 'unverified' : 'recommended';

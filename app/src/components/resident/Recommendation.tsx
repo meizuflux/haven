@@ -6,7 +6,7 @@ import React from 'react';
 import { ActivityIndicator, Text, View } from 'react-native';
 import { type } from '../../constants/theme';
 import { distanceKm } from '../../resident/api';
-import { STALE_AFTER_MINUTES } from '../../resident/rules';
+import { availabilityReport } from '../../resident/rules';
 import { ago, clock } from '../../resident/time';
 import type { Household, Recommendation as Rec, ShelterAssessment } from '../../resident/types';
 import { Icon } from './Icon';
@@ -119,7 +119,7 @@ function AssignedWithWarnings({ rec, household, now, onMessage, onEditNeeds }: {
           <Freshness assessment={d} now={now} reserved={rec.reserved} />
           <Unknowns rec={rec} assessment={d} onEditNeeds={onEditNeeds} />
 
-          <Action title="Message the coordination desk" icon="message-circle" onPress={onMessage} />
+          <PlanActions onMessage={onMessage} onEditNeeds={onEditNeeds} />
         </View>
       </View>
     </View>
@@ -162,11 +162,19 @@ function NoDestination({ rec, onMessage, onEditNeeds }: { rec: Rec; onMessage: (
         </View>
       )}
 
-      <View style={{ gap: 8 }}>
-        <Action title="Message the coordination desk" icon="message-circle" onPress={onMessage} />
-        {onEditNeeds && <LinkButton title="Review household needs" icon="edit-2" onPress={onEditNeeds} />}
-        <Text style={s.secondary}>Keep following official instructions.</Text>
-      </View>
+      <PlanActions onMessage={onMessage} onEditNeeds={onEditNeeds} note="Keep following official instructions." />
+    </View>
+  );
+}
+
+/** Shared coordination actions for both no-destination and warned-assignment states. */
+function PlanActions({ onMessage, onEditNeeds, note }: { onMessage: () => void; onEditNeeds?: () => void; note?: string }) {
+  const { s } = useDash();
+  return (
+    <View style={{ gap: 8 }}>
+      <Action title="Message the coordination desk" icon="message-circle" onPress={onMessage} />
+      {onEditNeeds && <LinkButton title="Review household needs" icon="edit-2" onPress={onEditNeeds} />}
+      {note && <Text style={s.secondary}>{note}</Text>}
     </View>
   );
 }
@@ -178,7 +186,6 @@ function PlanGuidance({ rec }: { rec: Rec }) {
   return (
     <View style={{ gap: 10, borderTopWidth: 1, borderTopColor: c.border, paddingTop: 16 }}>
       <Text style={s.strong}>Coordination plan guidance</Text>
-      <Text style={s.secondary}>This is the coordinators’ guidance, not a confirmation that a shelter meets every need.</Text>
       {reason.length > 0 && <Text style={s.body}>{reason}</Text>}
       {alerts.map((alert, index) => (
         <InlineNotice key={`${alert.code}-${index}`} tone={alert.severity === 'critical' ? 'critical' : 'attention'}
@@ -214,7 +221,6 @@ function AssessmentStats({ assessment, household }: { assessment: ShelterAssessm
 }
 
 function Checks({ assessment }: { assessment: ShelterAssessment }) {
-  const { s } = useDash();
   if (!assessment.checks.length) return null;
   return (
     <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }} accessibilityRole="list">
@@ -247,17 +253,18 @@ function Spaces({ assessment, household }: { assessment: ShelterAssessment; hous
 /** When availability was reported, and that nothing is a confirmed placement. */
 function Freshness({ assessment, now, reserved }: { assessment: ShelterAssessment; now: number; reserved: boolean }) {
   const { s } = useDash();
-  const at = assessment.shelter.spacesReportedAt;
-  const stale = now - at > STALE_AFTER_MINUTES;
+  const report = availabilityReport(assessment, now);
   return (
     <View style={{ gap: 4 }}>
-      <StatusLabel tone={stale ? 'attention' : 'neutral'} icon="clock">
-        Availability reported {clock(at)} ({ago(now, at)}){stale ? ' · may be out of date' : ''}
-      </StatusLabel>
+      {report && (
+        <StatusLabel tone={report.stale ? 'attention' : 'neutral'} icon="clock">
+          Availability reported {clock(report.at)} ({ago(now, report.at)}){report.stale ? ' · may be out of date' : ''}
+        </StatusLabel>
+      )}
       {reserved
         ? <StatusLabel tone="neutral" icon="info">Space counted for you in the coordinators’ plan. Placement not confirmed.</StatusLabel>
         : <StatusLabel tone="neutral" icon="info">Placement not confirmed. No space is reserved.</StatusLabel>}
-      {stale && <Text style={[s.secondary, { paddingLeft: 24 }]}>Check again before you leave.</Text>}
+      {report?.stale && <Text style={[s.secondary, { paddingLeft: 24 }]}>Check again before you leave.</Text>}
     </View>
   );
 }
