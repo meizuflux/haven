@@ -7,7 +7,7 @@ resident view.
 
 | Path | What it serves |
 | --- | --- |
-| `/` | Landing page: one-sentence explanation, walkthrough steps, and the entry link. |
+| `/` | Landing page: project brief, operator and resident demo links, and the operator-to-household workflow. |
 | `/demo` | Redirects to `/demo/operator`. |
 | `/demo/operator` | Demo shell with the operator dashboard in a full-width frame. |
 | `/demo/resident` | Demo shell with the resident app in a 390px phone frame. |
