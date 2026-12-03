@@ -22,14 +22,16 @@ Old dashboard links such as `/families/family_0000` redirect to the same path un
   production so they share `localStorage`.
 - `VITE_DASHBOARD_URL` and `VITE_RESIDENT_URL` override the embedded URLs during development. The
   production defaults are `/dashboard/` and `/resident/`.
-- The resident build must mount under `/resident/` and keep its assets and client routes nested
-  there. Build it with `HAVEN_RESIDENT_BASE_URL=/resident` so Expo's `experiments.baseUrl` prefixes
-  the export, and set `EXPO_PUBLIC_API_SAME_ORIGIN=1` so its API calls use the page origin.
-- The shell never imports the data adapter, auth provider, or seed. The operator and resident apps
-  own their data and auth paths. The shell only supplies the two mounted frames and the shared origin.
+- The frontend demo build must set `VITE_DEMO_MODE=1` (live authenticated mode is the default
+  when unset).
+- The resident demo web build must set `EXPO_PUBLIC_DEMO_MODE=1`, mount under `/resident/`, and keep
+  its assets and client routes nested there. Build it with `HAVEN_RESIDENT_BASE_URL=/resident` so
+  Expo's `experiments.baseUrl` prefixes the export, and set `EXPO_PUBLIC_API_SAME_ORIGIN=1` so its
+  API calls use the page origin.
 - Both frames read the anonymous demo through `/api/demo/...`. The server must set
-  `DEMO_DATABASE_PATH` to the disposable file created by `just demo-data`; demo routes fail closed
-  when it is unset, missing, or lacks the `demo_seed` marker, and never read the application database.
+  `DEMO_DATABASE_PATH` to the disposable file created by `just demo-data` / `just demo-seed`; demo
+  routes open it read-only and fail closed when it is unset, not a regular SQLite file, or lacks
+  the `demo_seed` marker, and never read the application database.
 - Reset is a shell control. It dispatches `haven:demo-reset` on the parent window, posts the same
   message to both frames, removes `haven*` keys from local and session storage as a fallback, then
   reloads both frames. The data layer owns restoring the starting scenario.
@@ -40,18 +42,24 @@ Old dashboard links such as `/families/family_0000` redirect to the same path un
 ## Local development
 
 ```sh
-cd frontend
-npm install
-npm run dev
+cd ../backend
+just demo-seed
+just demo-dev
 ```
 
-To show a separately running resident build in the phone frame:
+```sh
+cd ../frontend
+npm install
+VITE_DEMO_MODE=1 npm run dev
+```
+
+To show a separately running resident build in the phone frame (note that a different localhost port uses a separate `localStorage` origin from `:5173`):
 
 ```sh
 cd app
-npx expo start --web --port 8081
+EXPO_PUBLIC_DEMO_MODE=1 npx expo start --web --port 8081
 cd ../frontend
-VITE_RESIDENT_URL=http://127.0.0.1:8081/ npm run dev
+VITE_DEMO_MODE=1 VITE_RESIDENT_URL=http://127.0.0.1:8081/ npm run dev
 ```
 
 Without the override the phone frame requests `/resident/`, which is where deployment mounts the

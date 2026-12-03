@@ -25,9 +25,9 @@ The command exits nonzero on the first failed check and writes a report even whe
 
 | Origin path | Source | Notes |
 | --- | --- | --- |
-| `/` | `frontend/` landing + demo shell | SPA fallback for client routes |
+| `/` | `frontend/` landing + demo shell | Built with `VITE_DEMO_MODE=1`; SPA fallback for client routes |
 | `/dashboard/*` | `frontend/` | Dashboard document with router basename `/dashboard` |
-| `/resident/*` | `app/` Expo web export | Built with `HAVEN_RESIDENT_BASE_URL=/resident`; assets stay under `/resident/` |
+| `/resident/*` | `app/` Expo web export | Built with `EXPO_PUBLIC_DEMO_MODE=1` and `HAVEN_RESIDENT_BASE_URL=/resident` |
 | `/api/*`, `/health`, `/schema*` | `backend/` Litestar | Proxied to an isolated uvicorn process |
 
 The resident build is also compiled with `EXPO_PUBLIC_API_SAME_ORIGIN=1`, so its HTTP client uses
@@ -70,10 +70,14 @@ The harness asserts:
 8. A second browser profile still sees the peace baseline (independent `localStorage`).
 9. Reset restores both frames to peace without removing the assigned shelter.
 10. The demo baseline fingerprint is unchanged after the walkthrough and reset.
-11. The browser made only GET requests to `/api/demo/...` and requested no `/demo/*.json` seed
+11. Plan-affecting edits (`Recompute all plans`, `Edit profile`) are disabled in demo mode.
+12. Shelter-targeted broadcasts for another shelter (`shelter_08`) do not appear in the demo resident view (`shelter_01`).
+13. Resident help messages reach the operator `Family reports` queue and clear on reset.
+14. Direct links (`/dashboard/evacuation-preview`, `/families/family_0062` redirect, `/resident` -> `/resident/`, `/resident/*` catch-all) resolve without error.
+15. The browser made only GET requests to `/api/demo/...` and requested no `/demo/*.json` seed
     fallback; no login, initiate, family write, or application-database read reached the server.
-12. Both builds' assets were served under `/assets/` and `/resident/_expo/` without failures.
-13. There were no uncaught browser runtime exceptions or console errors.
+16. Both builds' assets were served under `/assets/` and `/resident/_expo/` without failures.
+17. There were no uncaught browser runtime exceptions or console errors.
 
 ## Evidence
 

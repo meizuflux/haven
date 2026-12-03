@@ -93,8 +93,9 @@ function buildFrontend() {
   const bin = ensureNodeModules('frontend')
   const out = join(BUILD, 'frontend')
   rmSync(out, { recursive: true, force: true })
-  run(join(bin, 'tsc'), ['--noEmit'], { cwd: join(REPO, 'frontend') })
-  run(join(bin, 'vite'), ['build', '--outDir', out, '--emptyOutDir'], { cwd: join(REPO, 'frontend') })
+  const env = { ...process.env, VITE_DEMO_MODE: '1' }
+  run(join(bin, 'tsc'), ['--noEmit'], { cwd: join(REPO, 'frontend'), env })
+  run(join(bin, 'vite'), ['build', '--outDir', out, '--emptyOutDir'], { cwd: join(REPO, 'frontend'), env })
   assert(existsSync(join(out, 'index.html')), 'frontend build did not produce index.html')
   return out
 }
@@ -105,8 +106,14 @@ function buildResident() {
   rmSync(out, { recursive: true, force: true })
   run(join(bin, 'expo'), ['export', '--platform', 'web', '--output-dir', out], {
     cwd: join(REPO, 'app'),
-    // One origin: assets under /resident/ and API calls relative to the page origin.
-    env: { ...process.env, CI: '1', HAVEN_RESIDENT_BASE_URL: '/resident', EXPO_PUBLIC_API_SAME_ORIGIN: '1' },
+    // One origin: explicit web demo mode, assets under /resident/, and API calls relative to the page origin.
+    env: {
+      ...process.env,
+      CI: '1',
+      EXPO_PUBLIC_DEMO_MODE: '1',
+      HAVEN_RESIDENT_BASE_URL: '/resident',
+      EXPO_PUBLIC_API_SAME_ORIGIN: '1',
+    },
   })
   assert(existsSync(join(out, 'index.html')), 'resident export did not produce index.html')
   const html = readFileSync(join(out, 'index.html'), 'utf8')
@@ -230,6 +237,7 @@ function waitFrameMissing(page, frame, text, timeoutMs = 45_000) {
 
 async function main() {
   rmSync(ARTIFACTS, { recursive: true, force: true })
+  rmSync(LOG, { force: true })
   mkdirSync(ARTIFACTS, { recursive: true })
   mkdirSync(dirname(DB), { recursive: true })
   for (const suffix of ['', '-wal', '-shm', '-journal']) {
@@ -397,6 +405,87 @@ async function main() {
       return `${broadcastTitle} above ${expectedShelterId} ${expectedShelter}`
     })
 
+    await check('shelter-targeted broadcast for another shelter does not leak to the demo resident', async () => {
+      const otherBroadcast = 'Shelter 08 parking update'
+      await pageA.clickText('Operator dashboard')
+      await pageA.clickText('Broadcasts', { frame: DASH })
+      await waitFrame(pageA, DASH, 'New broadcast')
+      const sentOther = await pageA.evaluate(`(() => {
+        const doc = document.querySelector(${JSON.stringify(DASH)})?.contentDocument;
+        if (!doc) return false;
+        const form = doc.querySelector('form.hx-compose');
+        if (!form) return false;
+        const titleInput = form.querySelector('input');
+        const messageInput = form.querySelector('textarea');
+        const selects = form.querySelectorAll('select');
+        const targetSelect = selects[selects.length - 1];
+        if (!titleInput || !messageInput || !targetSelect) return false;
+        const setVal = (el, v) => {
+          const proto = el instanceof doc.defaultView.HTMLTextAreaElement
+            ? doc.defaultView.HTMLTextAreaElement.prototype
+            : doc.defaultView.HTMLInputElement.prototype;
+          const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+          desc.set.call(el, v);
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        setVal(titleInput, ${JSON.stringify(otherBroadcast)});
+        setVal(messageInput, 'Move vehicles to the east lot.');
+        const opt = Array.from(targetSelect.options).find((o) => o.value && o.value !== ${JSON.stringify(expectedShelterId)});
+        if (!opt) return false;
+        const sDesc = Object.getOwnPropertyDescriptor(doc.defaultView.HTMLSelectElement.prototype, 'value');
+        sDesc.set.call(targetSelect, opt.value);
+        targetSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        return opt.value;
+      })()`)
+      assert(sentOther, 'could not populate shelter-targeted broadcast form')
+      await pageA.clickText('Send info broadcast', { frame: DASH })
+      await waitFrame(pageA, DASH, otherBroadcast)
+      await pageA.clickText('Resident view')
+      await waitFrame(pageA, RES, broadcastTitle)
+      await pageA.clickText('Updates', { frame: RES })
+      await waitFrame(pageA, RES, broadcastTitle)
+      assert(!(await pageA.frameText(RES)).includes(otherBroadcast), 'shelter-targeted broadcast leaked to unrelated resident')
+      await pageA.clickText('Plan', { frame: RES })
+      return `broadcast targeted to ${sentOther} excluded from ${DEMO_RESIDENT_ID} (${expectedShelterId})`
+    })
+
+    await check('resident help message reaches operator Family reports and plan-affecting edits stay disabled', async () => {
+      const helpMessage = 'Need water at home'
+      await pageA.clickText('Messages', { frame: RES })
+      await waitFrame(pageA, RES, 'Messages go to the coordination team')
+      const typed = await pageA.evaluate(`(() => {
+        const doc = document.querySelector(${JSON.stringify(RES)})?.contentDocument;
+        const ta = doc?.querySelector('textarea[aria-label="Message the coordination desk"], textarea');
+        if (!ta) return false;
+        const desc = Object.getOwnPropertyDescriptor(doc.defaultView.HTMLTextAreaElement.prototype, 'value');
+        desc.set.call(ta, ${JSON.stringify(helpMessage)});
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        const send = doc.querySelector('[aria-label="Send message"]');
+        if (!send) return false;
+        send.click();
+        return true;
+      })()`)
+      assert(typed, 'could not send message in resident composer')
+      await waitFrame(pageA, RES, helpMessage)
+      await waitFrame(pageA, RES, 'Sent')
+
+      await pageA.clickText('Operator dashboard')
+      await pageA.clickText('Family reports', { frame: DASH })
+      await waitFrame(pageA, DASH, helpMessage)
+
+      await pageA.clickText('Families', { frame: DASH })
+      await waitFrame(pageA, DASH, 'family_0001')
+      const recomputeDisabled = await pageA.evaluate(`(() => {
+        const doc = document.querySelector(${JSON.stringify(DASH)})?.contentDocument;
+        const btn = Array.from(doc?.querySelectorAll('button') || []).find((el) => el.innerText.includes('Recompute all plans'));
+        return !!btn?.disabled;
+      })()`)
+      assert(recomputeDisabled, 'Recompute all plans should be disabled in demo mode')
+      await pageA.clickText('Resident view')
+      await pageA.clickText('Plan', { frame: RES })
+      return 'resident help message synced to operator Family reports; Recompute all plans disabled'
+    })
+
     await check('reload preserves the active order in both views', async () => {
       await pageA.reload()
       await waitFrame(pageA, RES, broadcastTitle)
@@ -427,6 +516,35 @@ async function main() {
       assert(!overlay?.hurricane || overlay.hurricane.phase === 'peace', 'second browser overlay is not at peace')
       await pageB.screenshot(join(ARTIFACTS, '05-second-browser-baseline.png'))
       return 'peace, no broadcast, baseline shelter, no active overlay'
+    })
+
+    await check('direct links and legacy redirects resolve on the single origin', async () => {
+      await pageB.goto(`${origin}/dashboard/evacuation-preview`)
+      await pageB.waitFor('document.body.innerText.includes("Nearest shelter vs Haven")', {
+        label: 'direct /dashboard/evacuation-preview',
+        timeoutMs: 90_000,
+      })
+      await pageB.goto(`${origin}/families/${DEMO_RESIDENT_ID}`)
+      await pageB.waitFor(`location.pathname === "/dashboard/families/${DEMO_RESIDENT_ID}"`, {
+        label: 'legacy family redirect',
+      })
+      await pageB.waitFor(`document.body.innerText.includes("Family ${DEMO_RESIDENT_ID}")`, {
+        label: 'redirected family detail',
+      })
+      const editDisabled = await pageB.evaluate(`(() => {
+        const btn = Array.from(document.querySelectorAll('button')).find((el) => el.innerText.includes('Edit profile'));
+        return !!btn?.disabled;
+      })()`)
+      assert(editDisabled, 'Edit profile should be disabled in demo mode')
+      await pageB.goto(`${origin}/resident`)
+      await pageB.waitFor('location.pathname === "/resident/" && document.body.innerText.includes("Your assigned shelter")', {
+        label: 'direct /resident redirect',
+      })
+      await pageB.goto(`${origin}/resident/check`)
+      await pageB.waitFor('document.body.innerText.includes("Your assigned shelter")', {
+        label: 'direct /resident/check catch-all',
+      })
+      return '/dashboard/evacuation-preview, legacy /families/:id redirect, /resident -> /resident/, /resident/check'
     })
 
     await check('reset restores both frames and keeps the baseline intact', async () => {
@@ -511,9 +629,10 @@ async function main() {
       return `${dashboardAssets.length} dashboard assets, ${residentAssets.length} resident assets, 0 failures`
     })
 
-    await check('no uncaught runtime exceptions in the walkthrough browser', async () => {
-      assert(pageA.exceptions.length === 0, `browser exceptions: ${pageA.exceptions.join(' | ')}`)
-      return `0 exceptions, ${pageA.consoleErrors.length} console error(s)`
+    await check('no uncaught runtime exceptions in the walkthrough browsers', async () => {
+      assert(pageA.exceptions.length === 0, `browser A exceptions: ${pageA.exceptions.join(' | ')}`)
+      assert(pageB.exceptions.length === 0, `browser B exceptions: ${pageB.exceptions.join(' | ')}`)
+      return `0 exceptions, ${pageA.consoleErrors.length + pageB.consoleErrors.length} console error(s)`
     })
 
     const report = {
