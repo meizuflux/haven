@@ -12,6 +12,8 @@ import { api, ApiError, type LiveApi } from './api'
 import { useAuth } from './auth'
 import { isDemoMode } from './demo/mode'
 import { resetDemo as resetDemoStore, subscribeDemo } from './demo/store'
+import { resolveHurricanePhase, type HurricanePhaseState } from './lib/hurricane'
+import { nextSyncTime } from './lib/refresh'
 import type {
   ActivityEntry,
   AlertPage,
@@ -42,6 +44,8 @@ type DataContextValue = Collections & {
   errors: Errors
   lastSync: string | null
   loaded: boolean
+  /** Peace/active only when the latest status request succeeded; unavailable on failure. */
+  hurricanePhase: HurricanePhaseState | null
   refresh: () => Promise<void>
   mutate: <T>(fn: (client: LiveApi, disasterId: string) => Promise<T>) => Promise<T>
   /** Restore this browser profile to the versioned starting scenario. */
@@ -86,6 +90,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const [lastSync, setLastSync] = useState<string | null>(null)
   const [loaded, setLoaded] = useState(false)
   const current = useRef<string | null>(disasterId)
+  const refreshSeq = useRef(0)
 
   const fail = useCallback(
     (key: string, e: unknown) => {
@@ -116,8 +121,11 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const refresh = useCallback(async () => {
     const d = current.current
     if (!ready || !d) return
+    const seq = ++refreshSeq.current
     const results = await Promise.allSettled(COLLECTION_KEYS.map((key) => COLLECTIONS[key](d)))
-    if (current.current !== d) return // disaster switched mid-flight
+    // A disaster switch or a newer refresh makes this response stale; never
+    // apply it to the snapshot for another disaster.
+    if (current.current !== d || seq !== refreshSeq.current) return
     const next: Partial<Collections> = {}
     const errs: Errors = {}
     COLLECTION_KEYS.forEach((k, i) => {
@@ -135,7 +143,9 @@ export function DataProvider({ children }: { children: ReactNode }) {
       disasters: prev.disasters,
       ...errs,
     }))
-    setLastSync(new Date().toISOString())
+    // A completely failed poll did not sync anything, so the timestamp must
+    // not move forward and imply fresh data.
+    setLastSync((prev) => nextSyncTime(results, prev))
     setLoaded(true)
   }, [expire, ready])
 
@@ -148,7 +158,12 @@ export function DataProvider({ children }: { children: ReactNode }) {
     } catch {
       /* ignore */
     }
+    // Invalidate in-flight requests and drop every piece of the previous
+    // disaster's snapshot before the first poll for this one.
+    refreshSeq.current += 1
     setData(EMPTY)
+    setErrors((prev) => ({ disasters: prev.disasters }))
+    setLastSync(null)
     setLoaded(false)
     refresh()
     const t = setInterval(refresh, POLL_MS)
@@ -188,6 +203,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       errors,
       lastSync,
       loaded,
+      hurricanePhase: resolveHurricanePhase(data.hurricane, disasterId, loaded, errors.hurricane),
       refresh,
       mutate,
       resetDemo: async () => {

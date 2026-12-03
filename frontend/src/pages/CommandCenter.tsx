@@ -26,6 +26,8 @@ export default function CommandCenter() {
   const d = useData()
   const phase = useHurricanePhase()
   const active = phase === 'active'
+  const peace = phase === 'peace'
+  const unavailable = phase === 'unavailable'
   const { preview, loading, error, reload } = useEvacuationPreview(d.disasterId)
 
   // Refresh the charts when the phase flips or a shelter's capacity changes, not on every poll.
@@ -45,10 +47,21 @@ export default function CommandCenter() {
   const openShelters = d.shelters.filter((s) => s.status !== 'closed')
   const capacity = openShelters.reduce((t, s) => t + s.capacity.total_people, 0)
   const chartState = error ? `Charts could not be loaded: ${error}` : !m ? (loading ? 'Loading…' : 'No data yet.') : null
+  const loadTitle = active ? 'Shelter occupancy' : peace ? 'Planned shelter load' : 'Shelter load'
+  const loadSub = active
+    ? 'People assigned to each shelter, against its capacity'
+    : peace
+      ? 'Where households would go if an evacuation were ordered now'
+      : 'Last known load while hurricane status is unavailable'
 
   return (
     <div className="hx-page hx-cc">
       <h1 className="sr-only">Command center</h1>
+      {unavailable && (
+        <p className="notice notice-error hx-cc-status" role="alert">
+          Hurricane status could not be loaded. Initiate and stop actions stay disabled until a status refresh succeeds.
+        </p>
+      )}
       <div className="hx-stats" aria-label="Key figures">
         {active ? (
           <>
@@ -58,7 +71,7 @@ export default function CommandCenter() {
               sub={m ? `${n(m.households - m.unmet_households)} of ${n(m.households)}` : undefined} tone={m && m.unmet_households > 0 ? 'bad' : 'good'} />
             <Stat label="Open help requests" value={n(helpOpen)} sub={`of ${n(d.reports.length)} reports`} tone={helpOpen > 0 ? 'bad' : undefined} to="/comms/reports" />
           </>
-        ) : (
+        ) : peace ? (
           <>
             <Stat label="Shelters on standby" value={n(openShelters.length)} sub={`${n(capacity)} spaces ready`} tone="good" />
             <Stat label="Households registered" value={m ? n(m.households) : '—'} sub={m ? `${n(m.people)} people` : undefined} to="/families" />
@@ -66,13 +79,20 @@ export default function CommandCenter() {
               tone={m && m.unmet_households > 0 ? 'bad' : 'good'} />
             <Stat label="Households with care needs on file" value={m ? n(m.households_with_needs) : '—'} sub="medical, access, pets, children or care" />
           </>
+        ) : (
+          <>
+            <Stat label="Hurricane status" value={unavailable ? 'Unavailable' : 'Checking…'}
+              sub={unavailable ? 'latest status request failed' : 'waiting for the latest status'} tone={unavailable ? 'bad' : undefined} />
+            <Stat label="Shelters on file" value={n(openShelters.length)} sub={`${n(capacity)} spaces recorded`} />
+            <Stat label="Households registered" value={m ? n(m.households) : '—'} sub={m ? `${n(m.people)} people` : undefined} to="/families" />
+            <Stat label="Households with care needs on file" value={m ? n(m.households_with_needs) : '—'} sub="medical, access, pets, children or care" />
+          </>
         )}
       </div>
 
       <div className="hx-cc-charts">
-        <section className="hx-panel hx-chart" aria-label={active ? 'Shelter occupancy' : 'Planned shelter load'}>
-          <ChartHead title={active ? 'Shelter occupancy' : 'Planned shelter load'}
-            sub={active ? 'People assigned to each shelter, against its capacity' : 'Where households would go if an evacuation were ordered now'} />
+        <section className="hx-panel hx-chart" aria-label={loadTitle}>
+          <ChartHead title={loadTitle} sub={loadSub} />
           {chartState ? <p className="muted">{chartState}</p> : m && <ShelterLoad metrics={m} />}
         </section>
 

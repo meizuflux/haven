@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { CloudLightning, Play, RefreshCw, RotateCcw, X } from 'lucide-react'
 import type { EvacuationMetrics, Requirement } from '../api/types'
 import { useData } from '../data'
@@ -80,7 +80,14 @@ export default function EvacuationPreview() {
   const [algo, setAlgo] = useState<Algo>('naive')
   const [run, setRun] = useState<EvacPhase>('ready')
   const [filter, setFilter] = useState<EvacFilter>(null)
-  const [initiating, setInitiating] = useState(false)
+  const [initiating, setInitiating] = useState<{ disasterId: string | null } | null>(null)
+
+  // Opening a confirmation pins it to the current disaster; a selection change
+  // dismisses it so another disaster's peace status cannot re-enable it.
+  const initiatingForCurrentDisaster = initiating?.disasterId === d.disasterId ? initiating : null
+  useEffect(() => {
+    if (initiating && initiating.disasterId !== d.disasterId) setInitiating(null)
+  }, [d.disasterId, initiating])
 
   const households = preview?.households
   const extraPoints = useMemo(() => (households ?? []).map((h): [number, number] => [h.location.latitude, h.location.longitude]), [households])
@@ -121,8 +128,11 @@ export default function EvacuationPreview() {
             {run === 'done'
               ? <button className="btn" onClick={() => setRun('ready')}><RotateCcw size={13} /> Reset</button>
               : <button className="btn btn-primary" onClick={() => setRun('running')} disabled={!preview || run === 'running'}><Play size={13} /> {run === 'running' ? 'Running…' : 'Run preview'}</button>}
-            {phase === 'peace' && <button className="btn btn-danger" onClick={() => setInitiating(true)}><CloudLightning size={14} /> Initiate hurricane</button>}
+            {phase === 'peace' && <button className="btn btn-danger" onClick={() => setInitiating({ disasterId: d.disasterId })}><CloudLightning size={14} /> Initiate hurricane</button>}
           </div>
+          {phase === 'unavailable' && (
+            <span className="small" style={{ color: 'var(--red)' }} role="alert">Hurricane status unavailable; initiation is disabled until a status refresh succeeds.</span>
+          )}
           <span className="small muted">Simulation · straight-line paths, not routes</span>
         </div>
 
@@ -207,7 +217,7 @@ export default function EvacuationPreview() {
           </section>
         )}
       </aside>
-      {initiating && <InitiateHurricaneDialog onClose={() => setInitiating(false)} />}
+      {initiatingForCurrentDisaster && <InitiateHurricaneDialog onClose={() => setInitiating(null)} />}
     </div>
   )
 }
