@@ -10,6 +10,7 @@ import {
 } from 'react'
 import { api, ApiError, type LiveApi } from './api'
 import { useAuth } from './auth'
+import { resetDemo as resetDemoStore, subscribeDemo } from './demo/store'
 import type {
   ActivityEntry,
   AlertPage,
@@ -42,6 +43,8 @@ type DataContextValue = Collections & {
   loaded: boolean
   refresh: () => Promise<void>
   mutate: <T>(fn: (client: LiveApi, disasterId: string) => Promise<T>) => Promise<T>
+  /** Restore this browser profile to the versioned starting scenario. */
+  resetDemo: () => Promise<void>
 }
 
 // One provider loads every collection for the selected disaster and polls it,
@@ -68,7 +71,7 @@ const EMPTY: Collections = {
 }
 
 export function DataProvider({ children }: { children: ReactNode }) {
-  const { expire } = useAuth()
+  const { expire, ready } = useAuth()
   const [disasters, setDisasters] = useState<Disaster[]>([])
   const [disasterId, setDisasterId] = useState<string | null>(() => {
     try {
@@ -95,6 +98,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
   )
 
   useEffect(() => {
+    if (!ready) return
     api
       .listDisasters()
       .then((list) => {
@@ -106,11 +110,11 @@ export function DataProvider({ children }: { children: ReactNode }) {
         )
       })
       .catch((e) => fail('disasters', e))
-  }, [fail])
+  }, [fail, ready])
 
   const refresh = useCallback(async () => {
     const d = current.current
-    if (!d) return
+    if (!ready || !d) return
     const results = await Promise.allSettled(COLLECTION_KEYS.map((key) => COLLECTIONS[key](d)))
     if (current.current !== d) return // disaster switched mid-flight
     const next: Partial<Collections> = {}
@@ -132,9 +136,10 @@ export function DataProvider({ children }: { children: ReactNode }) {
     }))
     setLastSync(new Date().toISOString())
     setLoaded(true)
-  }, [expire])
+  }, [expire, ready])
 
   useEffect(() => {
+    if (!ready) return
     current.current = disasterId
     if (!disasterId) return
     try {
@@ -147,7 +152,16 @@ export function DataProvider({ children }: { children: ReactNode }) {
     refresh()
     const t = setInterval(refresh, POLL_MS)
     return () => clearInterval(t)
-  }, [disasterId, refresh])
+  }, [disasterId, ready, refresh])
+
+  // Another tab, or the reset control, changed the browser-owned scenario.
+  useEffect(
+    () =>
+      subscribeDemo((reason) => {
+        if (reason === 'external' || reason === 'reset') void refresh()
+      }),
+    [refresh],
+  )
 
   // Run a mutation, then refresh everything so derived views stay consistent.
   const mutate = useCallback(
@@ -176,6 +190,10 @@ export function DataProvider({ children }: { children: ReactNode }) {
       loaded,
       refresh,
       mutate,
+      resetDemo: async () => {
+        await resetDemoStore()
+        await refresh()
+      },
     }
   }, [data, disasters, disasterId, errors, lastSync, loaded, refresh, mutate])
 

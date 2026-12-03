@@ -21,8 +21,7 @@ shelters only report availability labels.
 
 ## Run
 
-Start the backend as described in [backend/README.md](../backend/README.md),
-then run:
+Start the seeded demo API (`cd ../backend && just demo-data && just dev`), then run:
 
 ```sh
 cd frontend
@@ -30,13 +29,15 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:5173 and sign in with an operator account. The dev server
-proxies `/api` to `http://127.0.0.1:8000` by default. Set `HAVEN_API_URL` before
-starting Vite to use a different backend. For a production deployment, route
-`/api` to the backend on the same origin.
+Open http://localhost:5173. The public demo has no sign-in and no embedded
+credentials: reads use the public `/api/demo/...` views over the `just demo-data`
+fixture. Visitor edits live in this browser profile under
+`haven.demo.scenario.v1`; reset clears them without changing the seeded database.
+The landing page lives at `/`, the dashboard at `/dashboard`, and the single-tab
+shell at `/demo/operator`.
 
-Run `npm run typecheck` to type-check, or `npm run build` to type-check and
-build the dashboard.
+Run `npm run typecheck` to type-check, `npm test` for the browser-store tests,
+or `npm run build` to type-check and build the dashboard.
 
 ## API types
 
