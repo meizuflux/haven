@@ -28,7 +28,7 @@ export function PaneTitle({ title, subtitle }: { title: string; subtitle?: strin
 
 export function PlanPane({ rec, household, now, updating, lastChange, instruction, onEditNeeds, onMessage }: {
   rec: Rec; household: Household; now: number; updating: boolean; lastChange: string[]; instruction: OfficialInstruction | null;
-  onEditNeeds: () => void; onMessage: () => void;
+  onEditNeeds?: () => void; onMessage: () => void;
 }) {
   return (
     <View style={{ gap: 24 }}>
@@ -92,9 +92,9 @@ export function MessagesPane({ messages, online, onSend }: { messages: Message[]
   );
 }
 
-export function HouseholdPane({ household, rec, online, editing, onEditing, onSave, onViewPlan, emergency, onSignOut }: {
+export function HouseholdPane({ household, rec, online, editing, onEditing, onSave, canEdit = true, isDemo = false, onViewPlan, emergency, onSignOut }: {
   household: Household; rec: Rec; online: boolean; editing: boolean; onEditing: (on: boolean) => void;
-  onSave: (h: Household) => Promise<void>; onViewPlan: () => void; emergency: string; onSignOut: () => void;
+  onSave: (h: Household) => Promise<void>; canEdit?: boolean; isDemo?: boolean; onViewPlan: () => void; emergency: string; onSignOut: () => void;
 }) {
   const { c, s } = useDash();
   const [draft, setDraft] = useState(household);
@@ -129,15 +129,20 @@ export function HouseholdPane({ household, rec, online, editing, onEditing, onSa
             <Text style={s.secondary}>{emergency}</Text>
           </View>
         </View>
-        <LinkButton title="Reset demo" icon="rotate-cw" tone="neutral" onPress={onSignOut} />
+        <LinkButton title={isDemo ? 'Reset demo' : 'Sign out'} icon={isDemo ? 'rotate-cw' : 'log-out'} tone="neutral" onPress={onSignOut} />
       </View>
+      {!canEdit && (
+        <Text style={s.secondary}>
+          Household edits are disabled in the public demo so your assigned shelter stays matched to the precomputed plan.
+        </Text>
+      )}
       {saved && !editing && (
         <InlineNotice tone="confirmed" icon="check-circle" title="Saved"
           action={<LinkButton title="View plan" icon="map" onPress={() => { setSaved(false); onViewPlan(); }} />}>
           Your plan has been updated with these answers.
         </InlineNotice>
       )}
-      {editing ? (
+      {canEdit && editing ? (
         <View style={[s.panel, { gap: 20 }]}>
           <Text accessibilityRole="header" aria-level={2} style={s.h2}>Edit household</Text>
           <NeedsFields draft={draft} setDraft={setDraft} />
@@ -148,7 +153,7 @@ export function HouseholdPane({ household, rec, online, editing, onEditing, onSa
           </View>
         </View>
       ) : (
-        <HouseholdFit household={household} rec={rec} onEdit={start} heading="Members and needs" />
+        <HouseholdFit household={household} rec={rec} onEdit={canEdit ? start : undefined} heading="Members and needs" />
       )}
     </View>
   );

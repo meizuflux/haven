@@ -43,3 +43,39 @@ test('resident overlay persists household edits, keeps reports and restores on r
   assert.equal(memory.getItem('haven:resident:family_0062'), null)
   assert.ok(store.getResetAt())
 })
+
+test('resident demo defaults to live mode and scopes broadcasts and hurricane by disaster and shelter target', async () => {
+  const { config } = await import('../src/constants/config')
+  const store = await import('../src/demo/store')
+  assert.equal(config.demoMode, false)
+
+  const overlay = {
+    version: store.DEMO_OVERLAY_VERSION,
+    hurricane: { disaster_id: 'other_disaster', phase: 'active' as const, started_at: '2026-12-03T00:00:00Z' },
+    updates: [
+      {
+        id: 'u_all', disaster_id: 'golden_gate_hurricane', title: 'All', message: 'm',
+        severity: 'critical' as const, published_at: '2026-12-03T00:01:00Z', target: { type: 'all' as const },
+      },
+      {
+        id: 'u_s1', disaster_id: 'golden_gate_hurricane', title: 'Shelter 1', message: 'm',
+        severity: 'critical' as const, published_at: '2026-12-03T00:02:00Z', target: { type: 'shelter' as const, shelter_id: 'shelter_01' },
+      },
+      {
+        id: 'u_s8', disaster_id: 'golden_gate_hurricane', title: 'Shelter 8', message: 'm',
+        severity: 'critical' as const, published_at: '2026-12-03T00:03:00Z', target: { type: 'shelter' as const, shelter_id: 'shelter_08' },
+      },
+      {
+        id: 'u_other', disaster_id: 'other_disaster', title: 'Other', message: 'm',
+        severity: 'critical' as const, published_at: '2026-12-03T00:04:00Z', target: { type: 'all' as const },
+      },
+    ],
+  }
+
+  const baseHurricane = { disaster_id: 'golden_gate_hurricane', phase: 'peace' as const, started_at: null }
+  assert.equal(store.mergeHurricane(baseHurricane, overlay, 'golden_gate_hurricane').phase, 'peace')
+  assert.equal(store.mergeHurricane(baseHurricane, overlay, 'other_disaster').phase, 'active')
+
+  const updates = store.mergeUpdates([], overlay, { disasterId: 'golden_gate_hurricane', assignedShelterId: 'shelter_01' })
+  assert.deepEqual(updates.map((u) => u.id), ['u_all', 'u_s1'])
+})

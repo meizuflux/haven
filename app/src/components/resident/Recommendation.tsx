@@ -15,7 +15,7 @@ export const km = (h: Household, a: ShelterAssessment) => `${distanceKm(h.locati
 
 export function Recommendation({ rec, household, now, updating, lastChange, onEditNeeds, onMessage }: {
   rec: Rec; household: Household; now: number; updating: boolean; lastChange: string[];
-  onEditNeeds: () => void; onMessage: () => void;
+  onEditNeeds?: () => void; onMessage: () => void;
 }) {
   const { c, s } = useDash();
 
@@ -81,7 +81,7 @@ export function Recommendation({ rec, household, now, updating, lastChange, onEd
           {unknowns.length > 0 && (
             <InlineNotice tone="attention" icon="help-circle" title="Still unknown">
               <View style={{ gap: 2 }}>{unknowns.map((u) => <Text key={u} style={s.noticeBody}>{u}</Text>)}</View>
-              {rec.householdUnknowns.length > 0 && <LinkButton title="Answer now" icon="edit-2" onPress={onEditNeeds} />}
+              {onEditNeeds && rec.householdUnknowns.length > 0 && <LinkButton title="Answer now" icon="edit-2" onPress={onEditNeeds} />}
             </InlineNotice>
           )}
 
@@ -118,7 +118,7 @@ function Freshness({ assessment, now, reserved }: { assessment: ShelterAssessmen
   );
 }
 
-function NoVerifiedDestination({ rec, household, onMessage, onEditNeeds }: { rec: Rec; household: Household; onMessage: () => void; onEditNeeds: () => void }) {
+function NoVerifiedDestination({ rec, household, onMessage, onEditNeeds }: { rec: Rec; household: Household; onMessage: () => void; onEditNeeds?: () => void }) {
   const { c, s } = useDash();
   const possible = rec.status === 'unverified' ? rec.destination : null;
   const all = [...(possible ? [possible] : []), ...rec.alternatives.map((a) => a.assessment)];
@@ -152,7 +152,7 @@ function NoVerifiedDestination({ rec, household, onMessage, onEditNeeds }: { rec
 
       <View style={{ gap: 8 }}>
         <Action title="Message the coordination desk" icon="message-circle" onPress={onMessage} />
-        <LinkButton title="Review household needs" icon="edit-2" onPress={onEditNeeds} />
+        {onEditNeeds && <LinkButton title="Review household needs" icon="edit-2" onPress={onEditNeeds} />}
         <Text style={s.secondary}>Keep following official instructions.</Text>
       </View>
     </View>

@@ -2,14 +2,16 @@
 // top. The scenario's allocation plan decides the destination. Checklist ticks and the local copy of
 // sent messages are stored on this device.
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { useAuth } from '../hooks/useAuth';
+import { z } from 'zod';
+import { isDemoMode } from '../demo/mode';
 import {
   addReport, DEMO_RESIDENT_ID, getOverlay, getResetAt, mergeFamilies, mergeHurricane, mergePlans,
   mergeShelters, mergeUpdates, subscribeDemo, updateFamily,
 } from '../demo/store';
-import { z } from 'zod';
-import { cache } from '../storage/cache';
+import { useAuth } from '../hooks/useAuth';
 import { http } from '../services/api/client';
+import { ApiError } from '../services/api/http';
+import { cache } from '../storage/cache';
 import {
   broadcastsFromUpdates, disasterSchema, familyPatch, familySchema, householdFromFamily, hurricaneSchema, instructionFromUpdates,
   planSchema, recommendationFromPlan, shelterFromApi, shelterSchema, updateSchema,
@@ -22,8 +24,9 @@ import type { Broadcast, Household, Message, OfficialInstruction, Recommendation
 
 const REFRESH_MS = 30000;
 const enc = encodeURIComponent;
+const meSchema = z.object({ id: z.string(), role: z.string(), family_id: z.string().nullable() });
 
-/** What the resident sees. */
+/** What the resident sees. While offline, the last good snapshot is shown instead of live data. */
 export interface View {
   now: number;
   household: Household;
@@ -53,8 +56,10 @@ interface Ready {
   lastSync: number | null;
   toggleStep: (id: string) => void;
   sendMessage: (body: string, retryId?: string) => void;
-  /** Resolves once the household edit is saved in this browser; rejects otherwise. */
+  /** Resolves once the household edit is saved; rejects otherwise. */
   saveHousehold: (h: Household) => Promise<void>;
+  canEditHousehold: boolean;
+  isDemo: boolean;
   signOut: () => void;
 }
 interface Setup { phase: 'setup'; createHousehold: (h: Household) => Promise<void>; signOut: () => void }
@@ -70,12 +75,35 @@ const zDisasters = z.object({ disasters: z.array(disasterSchema) });
 const zShelters = z.object({ shelters: z.array(shelterSchema) });
 const zUpdates = z.object({ updates: z.array(updateSchema) });
 
-async function listDisasters() { return (await http('/api/demo/disasters', zDisasters)).disasters; }
+async function listDisasters(demo: boolean) {
+  const path = demo ? '/api/demo/disasters' : '/api/disasters';
+  return (await http(path, zDisasters)).disasters;
+}
 
-async function fetchAll(): Promise<Data | null> {
+async function listLiveShelters(disasterId: string) {
+  return (await http('/api/shelters?disaster_id=' + enc(disasterId), zShelters)).shelters;
+}
+
+async function fetchLive(): Promise<Data | null> {
+  const me = await http('/api/me', meSchema);
+  if (!me.family_id) return null;
+  const family = await http('/api/families/' + enc(me.family_id), familySchema);
+  const [disasters, shelters, plan, updates, hurricane] = await Promise.all([
+    listDisasters(false),
+    listLiveShelters(family.disaster_id),
+    http('/api/families/' + enc(family.id) + '/plan', planSchema),
+    http('/api/disasters/' + enc(family.disaster_id) + '/updates', zUpdates).then((r) => r.updates),
+    http('/api/disasters/' + enc(family.disaster_id) + '/hurricane', hurricaneSchema),
+  ]);
+  const disaster = disasters.find((item) => item.id === family.disaster_id)
+    ?? { id: family.disaster_id, type: 'Disaster', name: 'Active emergency', status: 'active', affected_area: 'your area', updated_at: family.updated_at };
+  return { family, disaster, hurricane, shelters, plan, updates };
+}
+
+async function fetchDemo(): Promise<Data | null> {
   const family = await http('/api/demo/families/' + enc(DEMO_RESIDENT_ID), familySchema);
   const [disasters, shelters, plan, updates, hurricane] = await Promise.all([
-    listDisasters(),
+    listDisasters(true),
     http('/api/demo/disasters/' + enc(family.disaster_id) + '/shelters', zShelters).then((r) => r.shelters),
     http('/api/demo/families/' + enc(family.id) + '/plan', planSchema),
     http('/api/demo/disasters/' + enc(family.disaster_id) + '/updates', zUpdates).then((r) => r.updates),
@@ -84,14 +112,22 @@ async function fetchAll(): Promise<Data | null> {
   const overlay = getOverlay();
   const disaster = disasters.find((item) => item.id === family.disaster_id)
     ?? { id: family.disaster_id, type: 'Disaster', name: 'Active emergency', status: 'active', affected_area: 'your area', updated_at: family.updated_at };
+  const mergedPlan = mergePlans([plan], overlay, family.disaster_id)[0] ?? plan;
   return {
-    family: mergeFamilies([family], overlay)[0] ?? family,
+    family: mergeFamilies([family], overlay, family.disaster_id)[0] ?? family,
     disaster,
-    hurricane: mergeHurricane(hurricane, overlay),
-    shelters: mergeShelters(shelters, overlay),
-    plan: mergePlans([plan], overlay)[0] ?? plan,
-    updates: mergeUpdates(updates, overlay),
+    hurricane: mergeHurricane(hurricane, overlay, family.disaster_id),
+    shelters: mergeShelters(shelters, overlay, family.disaster_id),
+    plan: mergedPlan,
+    updates: mergeUpdates(updates, overlay, {
+      disasterId: family.disaster_id,
+      assignedShelterId: mergedPlan.shelter?.id ?? null,
+    }),
   };
+}
+
+function fetchAll(): Promise<Data | null> {
+  return isDemoMode ? fetchDemo() : fetchLive();
 }
 
 function snapshot(s: ResidentState): View {
@@ -126,7 +162,7 @@ export function ResidentProvider({ children }: { children: React.ReactNode }) {
   const [lastSync, setLastSync] = useState<number | null>(null);
   const data = useRef<Data | null>(null);
   const local = useRef<Local>({ checked: [], messages: [] });
-  const resetMark = useRef<string | undefined>(getResetAt());
+  const resetMark = useRef<string | undefined>(isDemoMode ? getResetAt() : undefined);
   const signOut = useCallback(() => { void auth.signOut(); }, [auth]);
 
   const localKey = (familyId: string) => `resident:${familyId}`;
@@ -138,8 +174,8 @@ export function ResidentProvider({ children }: { children: React.ReactNode }) {
     try {
       const next = await fetchAll();
       if (!next) { setPhase('setup'); return; }
-      const resetAt = getResetAt();
-      const didReset = !!resetAt && resetAt !== resetMark.current;
+      const resetAt = isDemoMode ? getResetAt() : undefined;
+      const didReset = isDemoMode && !!resetAt && resetAt !== resetMark.current;
       if (didReset) {
         resetMark.current = resetAt;
         local.current = { checked: [], messages: [] };
@@ -168,16 +204,19 @@ export function ResidentProvider({ children }: { children: React.ReactNode }) {
       setLastSync(Date.now());
       setPhase('ready');
     } catch (e) {
+      if (!isDemoMode && e instanceof ApiError && e.status === 401) { signOut(); return; }
       setError(errorText(e));
+      // Keep showing the last good data, clearly marked as saved, instead of failing the page.
+      setState((prev) => (prev ? { ...prev, online: false, saved: prev.saved ?? snapshot(prev) } : prev));
       setPhase((p) => (p === 'loading' ? 'error' : p));
     }
-  }, [persist]);
+  }, [signOut, persist]);
 
   useEffect(() => {
     void sync();
-    const unsubscribe = subscribeDemo(() => { void sync(); });
+    const unsubscribe = isDemoMode ? subscribeDemo(() => { void sync(); }) : undefined;
     const timer = setInterval(() => { void sync(); }, REFRESH_MS);
-    return () => { unsubscribe(); clearInterval(timer); };
+    return () => { unsubscribe?.(); clearInterval(timer); };
   }, [sync]);
 
   const toggleStep = useCallback((id: string) => {
@@ -188,12 +227,15 @@ export function ResidentProvider({ children }: { children: React.ReactNode }) {
   }, [persist]);
 
   const saveHousehold = useCallback(async (household: Household) => {
+    if (isDemoMode) {
+      throw new Error('Household edits are disabled in the public demo so your assigned shelter stays matched to the precomputed plan.');
+    }
     const family = data.current?.family;
     if (!family) throw new Error('Household not loaded yet');
     setUpdating(true);
     try {
-      const patch = familyPatch(household, family);
-      await updateFamily(family.id, family, { adults: patch.adults, children: patch.children, needs: patch.needs, resources: patch.resources });
+      await http('/api/families/' + enc(family.id), familySchema, { method: 'PATCH', body: familyPatch(household, family) });
+      await http('/api/families/' + enc(family.id) + '/plan/generate', planSchema, { method: 'POST' });
       await sync('Household needs updated');
     } finally { setUpdating(false); }
   }, [sync]);
@@ -211,16 +253,43 @@ export function ResidentProvider({ children }: { children: React.ReactNode }) {
     };
     const sending: Message = existing ? { ...existing, state: 'sending' } : { id, body, at: localMinute(Date.now()), state: 'sending' };
     put(sending);
-    // The overlay keeps the help request for the operator's report queue; the id makes retries idempotent.
-    void addReport({
-      id: `report-${id}`, family_id: family.id, type: 'need_help', message: sending.body,
-      location: family.location, status: 'received', client_request_id: id, created_at: new Date().toISOString(),
+    if (isDemoMode) {
+      // The overlay keeps the help request for the operator's report queue; the id makes retries idempotent.
+      void addReport({
+        id: `report-${id}`, family_id: family.id, disaster_id: family.disaster_id, type: 'need_help', message: sending.body,
+        location: family.location, status: 'received', client_request_id: id, created_at: new Date().toISOString(),
+      }).then(() => put({ ...sending, state: 'sent' }), () => put({ ...sending, state: 'failed' }));
+      return;
+    }
+    // Sent to coordinators as a help report; the id makes retries idempotent.
+    void http('/api/families/' + enc(family.id) + '/reports', z.object({ id: z.string() }), {
+      method: 'POST', body: { type: 'need_help', message: sending.body, location: family.location, client_request_id: id },
     }).then(() => put({ ...sending, state: 'sent' }), () => put({ ...sending, state: 'failed' }));
   }, [persist]);
 
-  const createHousehold = useCallback(async (_h: Household) => {
-    throw new Error('The seeded demo already has a household. Reset the demo to restore it.');
-  }, []);
+  const createHousehold = useCallback(async (h: Household) => {
+    if (isDemoMode) {
+      throw new Error('The seeded demo already has a household. Reset the demo to restore it.');
+    }
+    const disaster = (await listDisasters(false))[0];
+    if (!disaster) throw new Error('No active emergency is listed by the service');
+    const shelters = await listLiveShelters(disaster.id);
+    // Golden Gate Estates resident demo household location (or centre of shelters).
+    const lat = disaster.id === 'golden_gate_hurricane'
+      ? 26.31402411
+      : shelters.reduce((t, s) => t + s.location.latitude, 0) / Math.max(1, shelters.length);
+    const lng = disaster.id === 'golden_gate_hurricane'
+      ? -81.58765271
+      : shelters.reduce((t, s) => t + s.location.longitude, 0) / Math.max(1, shelters.length);
+    const patch = familyPatch(h, null);
+    await http('/api/families', familySchema, {
+      method: 'POST',
+      body: { disaster_id: disaster.id, adults: patch.adults, children: patch.children, location: { latitude: lat, longitude: lng },
+        needs: { ...patch.needs, immediate_medication: false, medical_notes: null }, resources: patch.resources },
+    });
+    setPhase('loading');
+    await sync();
+  }, [sync]);
 
   const retry = useCallback(() => { setPhase('loading'); void sync(); }, [sync]);
 
@@ -230,7 +299,7 @@ export function ResidentProvider({ children }: { children: React.ReactNode }) {
       const view = !state.online && state.saved ? state.saved : snapshot(state);
       return {
         phase, state, view, steps: preparationSteps(state.household), updating, disasterName: data.current?.disaster.name ?? '', lastSync,
-        toggleStep, sendMessage, saveHousehold, signOut,
+        toggleStep, sendMessage, saveHousehold, canEditHousehold: !isDemoMode, isDemo: isDemoMode, signOut,
       };
     }
     return { phase: phase === 'error' ? 'error' : 'loading', error, retry, signOut };

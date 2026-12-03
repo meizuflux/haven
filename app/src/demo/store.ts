@@ -3,7 +3,7 @@
 import type { ApiFamily, ApiHurricane, ApiPlan, ApiShelter, ApiUpdate } from '../resident/api';
 
 export type DemoReport = {
-  id: string; family_id: string; type: 'need_help' | 'other' | 'resource_request' | 'status_update';
+  id: string; family_id: string; disaster_id?: string; type: 'need_help' | 'other' | 'resource_request' | 'status_update';
   message: string; location: { latitude: number; longitude: number } | null;
   status: 'acknowledged' | 'received' | 'resolved'; client_request_id: string; created_at: string;
 };
@@ -103,38 +103,59 @@ export function resetDemo(): DemoOverlay {
   return overlay;
 }
 
-function mergeById<T extends { id: string }>(items: T[], overrides: Record<string, T> | undefined): T[] {
+function mergeById<T extends { id: string; disaster_id?: string }>(
+  items: T[],
+  overrides: Record<string, T> | undefined,
+  disasterId?: string,
+): T[] {
   if (!overrides) return items;
+  const matchesDisaster = (item: T) => !disasterId || !item.disaster_id || item.disaster_id === disasterId;
   const known = new Set(items.map((item) => item.id));
-  const next = items.map((item) => overrides[item.id] ?? item);
-  for (const item of Object.values(overrides)) if (!known.has(item.id)) next.push(item);
+  const next = items.map((item) => {
+    const override = overrides[item.id];
+    return override && matchesDisaster(override) ? override : item;
+  });
+  for (const item of Object.values(overrides)) if (!known.has(item.id) && matchesDisaster(item)) next.push(item);
   return next;
 }
 
-export function mergeFamilies(base: ApiFamily[], data: DemoOverlay): ApiFamily[] {
-  return mergeById(base, data.families);
+export function mergeFamilies(base: ApiFamily[], data: DemoOverlay, disasterId?: string): ApiFamily[] {
+  return mergeById(base, data.families, disasterId);
 }
 
-export function mergeShelters(base: ApiShelter[], data: DemoOverlay): ApiShelter[] {
-  return mergeById(base, data.shelters);
+export function mergeShelters(base: ApiShelter[], data: DemoOverlay, disasterId?: string): ApiShelter[] {
+  return mergeById(base, data.shelters, disasterId);
 }
 
-export function mergePlans(base: ApiPlan[], data: DemoOverlay): ApiPlan[] {
-  return base.map((plan) => data.plans?.[plan.family_id] ?? plan);
+export function mergePlans(base: ApiPlan[], data: DemoOverlay, disasterId?: string): ApiPlan[] {
+  return base.map((plan) => {
+    const override = data.plans?.[plan.family_id];
+    return override && (!disasterId || override.disaster_id === disasterId) ? override : plan;
+  });
 }
 
-export function mergeUpdates(base: ApiUpdate[], data: DemoOverlay): ApiUpdate[] {
-  const local = data.updates ?? [];
+export function mergeUpdates(
+  base: ApiUpdate[],
+  data: DemoOverlay,
+  options?: { disasterId?: string; assignedShelterId?: string | null },
+): ApiUpdate[] {
+  const local = (data.updates ?? []).filter((update) => {
+    if (options?.disasterId && update.disaster_id !== options.disasterId) return false;
+    if (!update.target || update.target.type === 'all') return true;
+    return update.target.type === 'shelter' && update.target.shelter_id === options?.assignedShelterId;
+  });
   const ids = new Set(base.map((update) => update.id));
   return [...local.filter((update) => !ids.has(update.id)), ...base];
 }
 
-export function mergeReports(base: DemoReport[], data: DemoOverlay): DemoReport[] {
-  return mergeById(base, data.reports);
+export function mergeReports(base: DemoReport[], data: DemoOverlay, disasterId?: string): DemoReport[] {
+  return mergeById(base, data.reports, disasterId);
 }
 
-export function mergeHurricane(base: ApiHurricane, data: DemoOverlay): ApiHurricane {
-  return data.hurricane ?? base;
+export function mergeHurricane(base: ApiHurricane, data: DemoOverlay, disasterId?: string): ApiHurricane {
+  if (!data.hurricane) return base;
+  if (disasterId && data.hurricane.disaster_id && data.hurricane.disaster_id !== disasterId) return base;
+  return data.hurricane;
 }
 
 export async function updateFamily(

@@ -10,6 +10,7 @@ import { HouseholdPane, MessagesPane, PlanPane, PreparePane, UpdatesPane } from 
 import { Action, LinkButton, useDash } from '../components/resident/parts';
 import { Composer } from '../components/resident/Updates';
 import { type } from '../constants/theme';
+import { useAuth } from '../hooks/useAuth';
 import { useResident } from '../resident/provider';
 import { STALE_AFTER_MINUTES } from '../resident/rules';
 import type { Household } from '../resident/types';
@@ -26,9 +27,10 @@ const TABS: { id: Tab; label: string; icon: IconName }[] = [
 
 export default function ResidentApp() {
   const ctx = useResident();
+  const { isDemo } = useAuth();
   if (ctx.phase === 'ready') return <Frame><Main /></Frame>;
-  if (ctx.phase === 'setup') return <Frame><Setup onCreate={ctx.createHousehold} onSignOut={ctx.signOut} /></Frame>;
-  return <Frame><Status error={ctx.phase === 'error' ? ctx.error : null} onRetry={ctx.retry} onSignOut={ctx.signOut} /></Frame>;
+  if (ctx.phase === 'setup') return <Frame><Setup onCreate={ctx.createHousehold} onSignOut={ctx.signOut} isDemo={isDemo} /></Frame>;
+  return <Frame><Status error={ctx.phase === 'error' ? ctx.error : null} onRetry={ctx.retry} onSignOut={ctx.signOut} isDemo={isDemo} /></Frame>;
 }
 
 function Main() {
@@ -61,14 +63,15 @@ function Main() {
   const panes: Record<Tab, React.ReactNode> = {
     plan: (
       <PlanPane rec={rec} household={view.household} now={view.now} updating={updating} lastChange={view.lastChange}
-        instruction={view.instruction} onEditNeeds={editNeeds} onMessage={() => setTab('messages')} />
+        instruction={view.instruction} onEditNeeds={ready.canEditHousehold ? editNeeds : undefined} onMessage={() => setTab('messages')} />
     ),
     prepare: <PreparePane steps={steps} checked={state.checked} onToggle={ready.toggleStep} />,
     updates: <UpdatesPane broadcasts={view.broadcasts} notices={state.notices} />,
     messages: <MessagesPane messages={state.messages} online={state.online} onSend={ready.sendMessage} />,
     household: (
       <HouseholdPane household={state.household} rec={rec} online={state.online} editing={editing} onEditing={setEditing}
-        onSave={ready.saveHousehold} onViewPlan={() => setTab('plan')} emergency={ready.disasterName} onSignOut={ready.signOut} />
+        onSave={ready.saveHousehold} canEdit={ready.canEditHousehold} isDemo={ready.isDemo}
+        onViewPlan={() => setTab('plan')} emergency={ready.disasterName} onSignOut={ready.signOut} />
     ),
   };
 
@@ -123,7 +126,7 @@ function TabBar({ tab, onTab, badges }: { tab: Tab; onTab: (t: Tab) => void; bad
   );
 }
 
-function Status({ error, onRetry, onSignOut }: { error: string | null; onRetry: () => void; onSignOut: () => void }) {
+function Status({ error, onRetry, onSignOut, isDemo }: { error: string | null; onRetry: () => void; onSignOut: () => void; isDemo: boolean }) {
   const { c, s } = useDash();
   return (
     <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 16 }}>
@@ -132,7 +135,7 @@ function Status({ error, onRetry, onSignOut }: { error: string | null; onRetry: 
           <Text accessibilityRole="header" style={s.h2}>Can’t load your plan</Text>
           <Text style={s.body}>{error}</Text>
           <Action title="Try again" icon="refresh-cw" onPress={onRetry} />
-          <LinkButton title="Reset demo" icon="rotate-cw" tone="neutral" onPress={onSignOut} />
+          <LinkButton title={isDemo ? 'Reset demo' : 'Sign out'} icon={isDemo ? 'rotate-cw' : 'log-out'} tone="neutral" onPress={onSignOut} />
         </View>
       ) : (
         <><ActivityIndicator color={c.green} size="large" /><Text style={s.secondary}>Loading your household plan…</Text></>
@@ -146,7 +149,7 @@ const NEW_HOUSEHOLD: Household = {
   location: { label: '', lat: 0, lng: 0 },
 };
 
-function Setup({ onCreate, onSignOut }: { onCreate: (h: Household) => Promise<void>; onSignOut: () => void }) {
+function Setup({ onCreate, onSignOut, isDemo }: { onCreate: (h: Household) => Promise<void>; onSignOut: () => void; isDemo: boolean }) {
   const { c, s } = useDash();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -157,9 +160,9 @@ function Setup({ onCreate, onSignOut }: { onCreate: (h: Household) => Promise<vo
         <Text accessibilityRole="header" style={s.h2}>Set up your household</Text>
         <Text style={s.body}>Tell us who’s with you and what you need to get a shelter recommendation.</Text>
         {busy && <ActivityIndicator color={c.green} />}
-        <LinkButton title="Reset demo" icon="rotate-cw" tone="neutral" onPress={onSignOut} />
+        <LinkButton title={isDemo ? 'Reset demo' : 'Sign out'} icon={isDemo ? 'rotate-cw' : 'log-out'} tone="neutral" onPress={onSignOut} />
       </View>
-      <SetupSheet visible={!busy} household={draft} error={error} onSignOut={onSignOut}
+      <SetupSheet visible={!busy} household={draft} error={error} onSignOut={onSignOut} isDemo={isDemo}
         onSave={(h) => { setDraft(h); setBusy(true); setError(null); onCreate(h).catch((e) => { setError(e instanceof Error ? e.message : 'Something went wrong'); setBusy(false); }); }} />
     </View>
   );
