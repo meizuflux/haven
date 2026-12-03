@@ -12,7 +12,7 @@
 // overlay. Network evidence therefore must show /api requests and no /demo/*.json seed fallback.
 // No external deployment and no writes to the seeded database.
 import { execFileSync, spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import { dirname, join, resolve } from 'node:path'
@@ -22,7 +22,11 @@ import { createOriginServer } from './serve.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = resolve(HERE, '../..')
-const RUNTIME = join(REPO, '.runtime/demo-smoke')
+// Tests point HAVEN_SMOKE_RUNTIME at a temporary directory so a deliberately failing run cannot
+// disturb the normal .runtime/demo-smoke workspace.
+const RUNTIME = process.env.HAVEN_SMOKE_RUNTIME
+  ? resolve(process.env.HAVEN_SMOKE_RUNTIME)
+  : join(REPO, '.runtime/demo-smoke')
 const BUILD = join(RUNTIME, 'build')
 const WWW = join(RUNTIME, 'www')
 const DB = join(RUNTIME, 'db/demo.sqlite3')
@@ -30,6 +34,8 @@ const APP_DB = join(RUNTIME, 'db/app.sqlite3')
 const LOG = join(RUNTIME, 'access.jsonl')
 const REPORT = join(RUNTIME, 'report.json')
 const ARTIFACTS = join(RUNTIME, 'artifacts')
+const HEALTH_TIMEOUT_MS = envMilliseconds('HAVEN_SMOKE_HEALTH_TIMEOUT_MS', 60_000)
+const PROCESS_GRACE_MS = 5_000
 
 const DEMO_RESIDENT_ID = 'family_0062'
 const DASH = 'iframe[title="Haven operator dashboard"]'
@@ -39,6 +45,13 @@ const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
 
 function flag(name) {
   return process.argv.includes(name)
+}
+
+function envMilliseconds(name, fallback) {
+  const raw = process.env[name]
+  if (!raw) return fallback
+  const value = Number(raw)
+  return Number.isFinite(value) && value >= 0 ? value : fallback
 }
 
 function log(message) {
@@ -72,7 +85,7 @@ function assert(condition, message) {
   if (!condition) throw new Error(message)
 }
 
-async function freePort() {
+export async function freePort() {
   return new Promise((done, fail) => {
     const server = net.createServer()
     server.once('error', fail)
@@ -81,6 +94,85 @@ async function freePort() {
       server.close(() => done(port))
     })
   })
+}
+
+function processRunning(proc) {
+  return Boolean(proc) && proc.pid != null && proc.exitCode === null && proc.signalCode === null
+}
+
+function groupExists(pgid) {
+  if (!pgid) return false
+  try {
+    process.kill(-pgid, 0)
+    return true
+  } catch (error) {
+    // EPERM still means the group exists; any other error means it is gone.
+    return error.code === 'EPERM'
+  }
+}
+
+function signalGroup(pgid, signal) {
+  if (!pgid) return false
+  try {
+    process.kill(-pgid, signal)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function waitForGroupExit(pgid, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (!groupExists(pgid)) return true
+    await sleep(Math.min(50, Math.max(1, deadline - Date.now())))
+  }
+  return !groupExists(pgid)
+}
+
+/**
+ * Stop a process and its children. On POSIX the detached child PID is the process-group ID, so
+ * keep signalling that group even after the leader exits: a uvicorn child can outlive uv. Best
+ * effort by design: teardown must never replace the error that ended the run.
+ */
+export async function stopProcess(proc, { graceMs = PROCESS_GRACE_MS } = {}) {
+  if (!proc) return
+  if (process.platform === 'win32') {
+    if (!processRunning(proc)) return
+    const exited = new Promise((done) => proc.once('exit', done))
+    try {
+      proc.kill('SIGTERM')
+    } catch {
+      /* already gone */
+    }
+    const force = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL')
+      } catch {
+        /* already gone */
+      }
+    }, graceMs)
+    force.unref?.()
+    try {
+      await Promise.race([exited, sleep(graceMs + 2_000)])
+    } finally {
+      clearTimeout(force)
+    }
+    try {
+      proc.kill('SIGKILL')
+    } catch {
+      /* already gone */
+    }
+    return
+  }
+
+  const pgid = proc.pid
+  if (!pgid || !groupExists(pgid)) return
+  signalGroup(pgid, 'SIGTERM')
+  if (await waitForGroupExit(pgid, graceMs)) return
+  // The leader may already be gone while a resistant child still holds the group open.
+  signalGroup(pgid, 'SIGKILL')
+  await waitForGroupExit(pgid, 2_000)
 }
 
 function ensureNodeModules(app) {
@@ -128,31 +220,62 @@ function assemble(frontendDist, residentDist) {
   cpSync(residentDist, join(WWW, 'resident'), { recursive: true })
 }
 
-async function startBackend() {
-  const port = await freePort()
-  const backend = join(REPO, 'backend')
-  log(`$ DATABASE_PATH=${APP_DB} DEMO_DATABASE_PATH=${DB} uv run --locked uvicorn haven.app:app --host 127.0.0.1 --port ${port}`)
-  const proc = spawn(
-    'uv',
-    ['run', '--locked', 'uvicorn', 'haven.app:app', '--no-proxy-headers', '--host', '127.0.0.1', '--port', String(port)],
-    { cwd: backend, env: { ...process.env, DATABASE_PATH: APP_DB, DEMO_DATABASE_PATH: DB }, stdio: ['ignore', 'pipe', 'pipe'] },
-  )
+/**
+ * Start the isolated backend and wait for /health. A process that exits before the health check or
+ * never becomes healthy is stopped together with its children before the error is rethrown.
+ */
+export async function startBackend({
+  backendDir = join(REPO, 'backend'),
+  appDatabase = APP_DB,
+  demoDatabase = DB,
+  command = 'uv',
+  args = null,
+  port: requestedPort,
+  healthTimeoutMs = HEALTH_TIMEOUT_MS,
+  environment = process.env,
+} = {}) {
+  const port = requestedPort ?? (await freePort())
+  const commandArgs = args ?? ['run', '--locked', 'uvicorn', 'haven.app:app', '--no-proxy-headers', '--host', '127.0.0.1', '--port', String(port)]
+  const origin = `http://127.0.0.1:${port}`
+  log(`$ DATABASE_PATH=${appDatabase} DEMO_DATABASE_PATH=${demoDatabase} ${[command, ...commandArgs].join(' ')}`)
+  const proc = spawn(command, commandArgs, {
+    cwd: backendDir,
+    env: { ...environment, DATABASE_PATH: appDatabase, DEMO_DATABASE_PATH: demoDatabase },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: process.platform !== 'win32',
+  })
   let output = ''
+  let exitInfo = null
+  let spawnError = null
   proc.stdout?.on('data', (chunk) => (output += chunk))
   proc.stderr?.on('data', (chunk) => (output += chunk))
-  const origin = `http://127.0.0.1:${port}`
-  const deadline = Date.now() + 60_000
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(`${origin}/health`)
-      if (response.ok) return { proc, origin, output: () => output }
-    } catch {
-      /* starting */
+  proc.on('exit', (code, signal) => {
+    exitInfo = { code, signal }
+  })
+  proc.on('error', (error) => {
+    spawnError = error
+  })
+  const describe = () => `code ${exitInfo?.code ?? 'null'}, signal ${exitInfo?.signal ?? 'null'}`
+  const withOutput = (message) => (output.trim() ? `${message}\nBackend output:\n${output}` : message)
+  const deadline = Date.now() + healthTimeoutMs
+  try {
+    while (Date.now() < deadline) {
+      if (spawnError) throw new Error(`Backend failed to spawn: ${spawnError.message}`)
+      if (exitInfo) throw new Error(`Backend exited before becoming healthy (${describe()})`)
+      try {
+        const remaining = Math.max(1, Math.min(1_000, deadline - Date.now()))
+        const response = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(remaining) })
+        if (response.ok) return { proc, origin, output: () => output, stop: () => stopProcess(proc) }
+      } catch {
+        /* starting: connection refused, reset, or a health probe timed out */
+      }
+      await sleep(300)
     }
-    await sleep(300)
+    throw new Error(`Backend did not become healthy within ${healthTimeoutMs}ms (${describe()})`)
+  } catch (error) {
+    await stopProcess(proc).catch(() => {})
+    throw new Error(withOutput(error instanceof Error ? error.message : String(error)))
   }
-  proc.kill('SIGKILL')
-  throw new Error(`Backend did not become healthy.\n${output}`)
 }
 
 async function api(origin, path, token, init = {}) {
@@ -235,71 +358,162 @@ function waitFrameMissing(page, frame, text, timeoutMs = 45_000) {
   )
 }
 
-async function main() {
-  rmSync(ARTIFACTS, { recursive: true, force: true })
-  rmSync(LOG, { force: true })
-  mkdirSync(ARTIFACTS, { recursive: true })
-  mkdirSync(dirname(DB), { recursive: true })
-  for (const suffix of ['', '-wal', '-shm', '-journal']) {
-    rmSync(DB + suffix, { force: true })
-    rmSync(APP_DB + suffix, { force: true })
+function browserEvidence(page) {
+  return page ? { exceptions: page.exceptions, console_errors: page.consoleErrors } : null
+}
+
+function reportEnvelope(state, status) {
+  return {
+    schema_version: 1,
+    run_id: state.runId,
+    started_at: state.startedAt,
+    generated_at: new Date().toISOString(),
+    status,
+    stage: state.stage,
+    source: state.source ?? null,
+    origin: state.server?.origin ?? null,
+    backend_origin: state.backend?.origin ?? null,
+    database: { demo: DB, application: APP_DB },
+    health_timeout_ms: HEALTH_TIMEOUT_MS,
+    checks: state.checks,
+    requests: state.server?.requests ?? [],
+    browser_a: browserEvidence(state.pageA),
+    browser_b: browserEvidence(state.pageB),
+    artifacts: ARTIFACTS,
   }
-  const source = gitState()
-  log(`\nSource ${source.head} on ${source.branch}${source.status.length ? ` with ${source.status.length} uncommitted path(s)` : ' (clean)'}`)
+}
 
-  log('\n== Build ==')
-  let frontendDist = join(BUILD, 'frontend')
-  let residentDist = join(BUILD, 'resident')
-  if (flag('--no-build')) {
-    assert(existsSync(join(frontendDist, 'index.html')), '--no-build requires an earlier frontend build')
-    assert(existsSync(join(residentDist, 'index.html')), '--no-build requires an earlier resident build')
-    log('reusing previous builds')
-  } else {
-    frontendDist = buildFrontend()
-    residentDist = buildResident()
+function writeReport(report) {
+  mkdirSync(dirname(REPORT), { recursive: true })
+  writeFileSync(REPORT, JSON.stringify(report, null, 2))
+}
+
+function failureReport(state, error) {
+  const report = reportEnvelope(state, 'failed')
+  const message = error instanceof Error ? error.message : String(error)
+  report.failed = message
+  report.error = {
+    name: error instanceof Error ? error.name : 'Error',
+    message,
+    stack: error instanceof Error ? error.stack : null,
   }
-  assemble(frontendDist, residentDist)
+  report.baseline = state.baseline?.fingerprint ?? null
+  return report
+}
 
-  log('\n== Isolated backend database ==')
-  run('just', ['demo-data'], {
-    cwd: join(REPO, 'backend'),
-    env: { ...process.env, DATABASE_PATH: APP_DB, DEMO_DATABASE_PATH: DB },
-  })
-  assert(existsSync(DB), 'just demo-data did not create the isolated demo database')
+async function cleanup(state) {
+  const steps = [
+    ['browser B', () => state.pageB?.close()],
+    ['browser A', () => state.pageA?.close()],
+    ['origin server', () => state.server?.close()],
+    ['backend', () => state.backend?.stop()],
+  ]
+  for (const [name, step] of steps) {
+    try {
+      await step()
+    } catch (error) {
+      // Cleanup is best effort: log it, but keep the original failure (or the passing result).
+      log(`cleanup: ${name} failed (ignored): ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+}
 
-  const backend = await startBackend()
-  const server = await createOriginServer({
-    frontendDist: WWW,
-    residentDist: join(WWW, 'resident'),
-    apiOrigin: backend.origin,
-    logPath: LOG,
-  })
-  const origin = server.origin
-  log(`origin ${origin} -> api ${backend.origin}`)
-
-  const baseline = await readBaseline(origin)
-  const expectedShelter = baseline.plan.shelter.name
-  const expectedShelterId = baseline.plan.shelter.id
-  const hurricaneName = 'Hurricane Delia'
-  const hurricaneCategory = 4
-  const broadcastTitle = `${hurricaneName} evacuation order`
-  const naiveUnmet = baseline.preview.naive.unmet_households
-  const personalizedUnmet = baseline.preview.personalized.unmet_households
-  log(
-    `baseline: ${baseline.householdCount} households, resident ${DEMO_RESIDENT_ID} -> ${expectedShelterId} ${expectedShelter}, ` +
-      `nearest unmet ${naiveUnmet}, Haven unmet ${personalizedUnmet}`,
-  )
-
-  const checks = []
-  const check = async (name, fn) => {
-    const evidence = await fn()
-    checks.push({ name, ok: true, evidence })
-    log(`PASS  ${name}${evidence ? ` — ${evidence}` : ''}`)
+export async function main() {
+  const state = {
+    runId: randomUUID(),
+    startedAt: new Date().toISOString(),
+    stage: 'initialize',
+    source: null,
+    baseline: null,
+    backend: null,
+    server: null,
+    pageA: null,
+    pageB: null,
+    checks: [],
   }
 
-  let pageA = null
-  let pageB = null
   try {
+    // Remove the previous report before doing anything else so an early crash can never leave an
+    // old pass looking like the result of this run. A running marker is written immediately after.
+    rmSync(REPORT, { force: true })
+    rmSync(ARTIFACTS, { recursive: true, force: true })
+    rmSync(LOG, { force: true })
+    mkdirSync(ARTIFACTS, { recursive: true })
+    mkdirSync(dirname(DB), { recursive: true })
+    for (const suffix of ['', '-wal', '-shm', '-journal']) {
+      rmSync(DB + suffix, { force: true })
+      rmSync(APP_DB + suffix, { force: true })
+    }
+
+    state.stage = 'source'
+    writeReport(reportEnvelope(state, 'running'))
+    const source = gitState()
+    state.source = source
+    log(`\nSource ${source.head} on ${source.branch}${source.status.length ? ` with ${source.status.length} uncommitted path(s)` : ' (clean)'}`)
+
+    state.stage = 'build'
+    log('\n== Build ==')
+    let frontendDist = join(BUILD, 'frontend')
+    let residentDist = join(BUILD, 'resident')
+    if (flag('--no-build')) {
+      assert(existsSync(join(frontendDist, 'index.html')), '--no-build requires an earlier frontend build')
+      assert(existsSync(join(residentDist, 'index.html')), '--no-build requires an earlier resident build')
+      log('reusing previous builds')
+    } else {
+      frontendDist = buildFrontend()
+      residentDist = buildResident()
+    }
+    state.stage = 'assemble'
+    assemble(frontendDist, residentDist)
+
+    state.stage = 'database'
+    log('\n== Isolated backend database ==')
+    run('just', ['demo-data'], {
+      cwd: join(REPO, 'backend'),
+      env: { ...process.env, DATABASE_PATH: APP_DB, DEMO_DATABASE_PATH: DB },
+    })
+    assert(existsSync(DB), 'just demo-data did not create the isolated demo database')
+
+    state.stage = 'backend'
+    const backend = await startBackend()
+    state.backend = backend
+
+    state.stage = 'origin'
+    const server = await createOriginServer({
+      frontendDist: WWW,
+      residentDist: join(WWW, 'resident'),
+      apiOrigin: backend.origin,
+      logPath: LOG,
+    })
+    state.server = server
+    const origin = server.origin
+    log(`origin ${origin} -> api ${backend.origin}`)
+
+    state.stage = 'baseline'
+    const baseline = await readBaseline(origin)
+    state.baseline = baseline
+    const expectedShelter = baseline.plan.shelter.name
+    const expectedShelterId = baseline.plan.shelter.id
+    const hurricaneName = 'Hurricane Delia'
+    const hurricaneCategory = 4
+    const broadcastTitle = `${hurricaneName} evacuation order`
+    const naiveUnmet = baseline.preview.naive.unmet_households
+    const personalizedUnmet = baseline.preview.personalized.unmet_households
+    log(
+      `baseline: ${baseline.householdCount} households, resident ${DEMO_RESIDENT_ID} -> ${expectedShelterId} ${expectedShelter}, ` +
+        `nearest unmet ${naiveUnmet}, Haven unmet ${personalizedUnmet}`,
+    )
+
+    state.stage = 'browser'
+    const checks = state.checks
+    const check = async (name, fn) => {
+      const evidence = await fn()
+      checks.push({ name, ok: true, evidence })
+      log(`PASS  ${name}${evidence ? ` — ${evidence}` : ''}`)
+    }
+
+    let pageA = null
+    let pageB = null
     log('\n== Same-origin backend ==')
     await check('backend health on the demo origin', async () => {
       const response = await fetch(`${origin}/health`)
@@ -333,6 +547,7 @@ async function main() {
     })
 
     pageA = await launchBrowser()
+    state.pageA = pageA
     log('\n== Browser A: landing, compare, initiate, resident, reload, reset ==')
 
     await check('landing page renders the public entry points', async () => {
@@ -501,6 +716,7 @@ async function main() {
 
     log('\n== Browser B: independent browser profile ==')
     pageB = await launchBrowser()
+    state.pageB = pageB
     await check('a second browser profile sees the untouched baseline', async () => {
       await pageB.goto(`${origin}/demo/operator`)
       await waitFrame(pageB, DASH, 'All clear')
@@ -635,12 +851,10 @@ async function main() {
       return `0 exceptions, ${pageA.consoleErrors.length + pageB.consoleErrors.length} console error(s)`
     })
 
+    state.stage = 'report'
     const report = {
-      generated_at: new Date().toISOString(),
-      source,
-      origin,
-      backend_origin: backend.origin,
-      database: { demo: DB, application: APP_DB },
+      ...reportEnvelope(state, 'passed'),
+      finished_at: new Date().toISOString(),
       baseline: {
         disaster_id: baseline.disaster.id,
         resident_family_id: DEMO_RESIDENT_ID,
@@ -652,41 +866,27 @@ async function main() {
         fingerprint: baseline.fingerprint,
       },
       builds: { frontend: frontendDist, resident: residentDist, origin_root: WWW },
-      checks,
-      requests: server.requests,
-      browser_a: { exceptions: pageA.exceptions, console_errors: pageA.consoleErrors },
-      browser_b: { exceptions: pageB.exceptions, console_errors: pageB.consoleErrors },
-      artifacts: ARTIFACTS,
     }
-    writeFileSync(REPORT, JSON.stringify(report, null, 2))
+    writeReport(report)
     log(`\nAll ${checks.length} checks passed. Report: ${REPORT}`)
     log(`Screenshots: ${ARTIFACTS}`)
   } catch (error) {
-    const report = {
-      generated_at: new Date().toISOString(),
-      source,
-      failed: error instanceof Error ? error.message : String(error),
-      origin,
-      baseline: baseline.fingerprint,
-      checks,
-      requests: server.requests,
-      browser_a: pageA ? { exceptions: pageA.exceptions, console_errors: pageA.consoleErrors } : null,
-      browser_b: pageB ? { exceptions: pageB.exceptions, console_errors: pageB.consoleErrors } : null,
-      artifacts: ARTIFACTS,
+    const report = failureReport(state, error)
+    try {
+      writeReport(report)
+    } catch (reportError) {
+      log(`Could not write failure report: ${reportError instanceof Error ? reportError.message : String(reportError)}`)
     }
-    mkdirSync(dirname(REPORT), { recursive: true })
-    writeFileSync(REPORT, JSON.stringify(report, null, 2))
-    if (pageA) await pageA.screenshot(join(ARTIFACTS, '99-failure.png')).catch(() => {})
+    if (state.pageA) await state.pageA.screenshot(join(ARTIFACTS, '99-failure.png')).catch(() => {})
     throw error
   } finally {
-    await pageB?.close()
-    await pageA?.close()
-    await server.close()
-    backend.proc.kill('SIGTERM')
+    await cleanup(state)
   }
 }
 
-main().catch((error) => {
-  console.error(`\nSMOKE FAILED: ${error instanceof Error ? error.stack : error}`)
-  process.exitCode = 1
-})
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error(`\nSMOKE FAILED: ${error instanceof Error ? error.stack : error}`)
+    process.exitCode = 1
+  })
+}

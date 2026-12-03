@@ -19,7 +19,33 @@ Prerequisites: Node.js 22 or newer, `just`, `uv`, `npm install` already run in `
 `app/`, and a Chromium/Chrome binary. The harness looks in the Playwright browser cache, then
 common install locations; set `CHROME_PATH` to override.
 
-The command exits nonzero on the first failed check and writes a report even when it fails.
+The command exits nonzero on the first failed check and writes a report even when it fails during
+setup, build, seeding, backend startup, baseline reads, or browser checks. A run starts by deleting
+the previous report and writing a `status: "running"` report, so a crashed or early-failed run can
+never leave an old pass looking current.
+
+Run the harness lifecycle regression tests (no build, database, or browser needed):
+
+```sh
+node --test scripts/demo-smoke/run.test.mjs
+```
+
+## Failure handling
+
+- The report identifies the run (`run_id`), the phase that failed (`stage`), and the error message.
+  Successful reports use `status: "passed"`; failures use `status: "failed"` with `failed` and
+  `error` fields.
+- The backend must answer `/health` within 60 seconds. Override the wait for local experiments with
+  `HAVEN_SMOKE_HEALTH_TIMEOUT_MS`. A process that exits before the health check fails immediately
+  instead of waiting for the full timeout.
+- The backend runs in its own process group. On a health timeout, spawn failure, early exit, or any
+  later failure, teardown sends `SIGTERM`, then `SIGKILL` after five seconds, to the whole group so
+  uv and uvicorn cannot be left holding the port.
+- Teardown closes both browsers, the origin server, and the backend even when setup was only
+  partially complete. Each teardown step is best effort; cleanup errors are logged and never mask
+  the original failure.
+- Tests can isolate a deliberately failing harness run with `HAVEN_SMOKE_RUNTIME=/tmp/...`; the
+  normal runtime stays `.runtime/demo-smoke/`.
 
 ## What it builds and serves
 
@@ -83,7 +109,7 @@ The harness asserts:
 
 The run writes:
 
-- `.runtime/demo-smoke/report.json` — checks, baseline values, request log, browser errors, build paths
+- `.runtime/demo-smoke/report.json` — run status/stage, checks, baseline values, request log, browser errors, build paths
 - `.runtime/demo-smoke/access.jsonl` — every request served by the origin, including proxy status
 - `.runtime/demo-smoke/artifacts/*.png` — landing, comparison, initiated, resident, second browser, reset
 
@@ -106,7 +132,9 @@ a second seed artifact.
 
 `frontend/dist/`, `app/dist/`, and `.runtime/` are disposable. They are covered by the existing
 ignore rules (`frontend/.gitignore`, the root `dist/` rule, and `.runtime/`), so no generated build
-output should be staged. The harness writes only under `.runtime/demo-smoke/`.
+output should be staged. The harness writes only under `.runtime/demo-smoke/`. The root
+`.gitignore` also ignores `/.worktree/`, so Orca worktrees created inside the checkout stay out of
+the repository status.
 
 ## Scope
 
