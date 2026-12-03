@@ -147,6 +147,11 @@ export function recommendationFromPlan(plan: ApiPlan, h: Household, shelters: Sh
     alternatives: rest.map((a) => ({ assessment: a, whyNot: whyNot(a) })),
     householdUnknowns: householdUnknowns(h),
     reserved: !!destination && plan.capacity_reserved,
+    guidance: {
+      reason: plan.reason,
+      instructions: [...plan.instructions],
+      alerts: plan.alerts.map((alert) => ({ code: alert.code, severity: alert.severity, message: alert.message })),
+    },
   };
 }
 

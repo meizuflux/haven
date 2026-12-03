@@ -96,13 +96,33 @@ export interface ShelterAssessment {
   verified: boolean;
 }
 
+/** A warning carried by the coordination plan. The message is shown verbatim. */
+export interface PlanAlert {
+  code: string;
+  severity: 'warning' | 'critical';
+  message: string;
+}
+
+/** Guidance from the coordination plan, kept separate from the app's fit checks. */
+export interface PlanGuidance {
+  /** Why the plan made this assignment, in the coordinators' words. */
+  reason: string;
+  /** Ordered actions the plan asks the household to take. */
+  instructions: string[];
+  /** Capacity or needs warnings attached to the assignment. */
+  alerts: PlanAlert[];
+}
+
 export interface Recommendation {
-  /** recommended: a confirmed fit. unverified: the plan's shelter has unconfirmed or unmet needs. none: no destination. */
+  /** recommended: a confirmed fit. unverified: the plan's shelter has warnings, unconfirmed or unmet needs. none: no destination. */
   status: 'recommended' | 'unverified' | 'none';
+  /** The shelter selected by the coordination plan. Set whenever the plan assigned one, including when unverified. */
   destination: ShelterAssessment | null;
   alternatives: { assessment: ShelterAssessment; whyNot: string }[];
   /** Household-side unknowns that affect the choice. */
   householdUnknowns: string[];
   /** The coordinators' plan counted space for this household. Still not a confirmed placement. */
   reserved: boolean;
+  /** The plan's reason, instructions and alert messages, preserved for display. */
+  guidance: PlanGuidance;
 }

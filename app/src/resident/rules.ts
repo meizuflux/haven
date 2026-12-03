@@ -99,18 +99,24 @@ export function describeChange(before: Recommendation | null, after: Recommendat
   const lines: string[] = [];
   const b = before.destination;
   const a = after.destination;
-  if (b?.shelter.id !== a?.shelter.id) {
+  const sameDestination = b?.shelter.id === a?.shelter.id;
+  if (!sameDestination) {
     if (a && b) {
       lines.push(after.status === 'recommended'
         ? `Recommended destination changed from ${b.shelter.name} to ${a.shelter.name}.`
-        : `${b.shelter.name} can no longer be recommended. ${a.shelter.name} is a possible option but is not verified.`);
-    } else if (a) lines.push(`${a.shelter.name} is now the best available option.`);
-    else if (b) lines.push(`${b.shelter.name} can no longer be recommended.`);
+        : `${b.shelter.name} can no longer be recommended. ${a.shelter.name} is now the assigned shelter, but its fit is not fully confirmed.`);
+    } else if (a) {
+      lines.push(after.status === 'recommended'
+        ? `${a.shelter.name} is now the recommended destination.`
+        : `${a.shelter.name} is now the assigned shelter, but its fit is not fully confirmed.`);
+    } else if (b) lines.push(`${b.shelter.name} can no longer be recommended.`);
   } else if (a && b && a.shelter.spaces !== b.shelter.spaces) {
     lines.push(`${a.shelter.name} now reports ${a.shelter.spaces === 0 ? 'no' : a.shelter.spaces ?? 'no'} spaces available (was ${b.shelter.spaces ?? 'not reported'}).`);
   }
-  if (before.status !== after.status) {
-    if (after.status === 'unverified') lines.push('No destination can be fully confirmed for your household right now.');
+  if (before.status !== after.status && sameDestination) {
+    if (after.status === 'unverified') lines.push(after.destination
+      ? `${after.destination.shelter.name} is still your assigned shelter, but a plan warning means its fit is not fully confirmed.`
+      : 'No destination can be fully confirmed for your household right now.');
     if (after.status === 'none') lines.push('No suitable destination is currently available.');
     if (after.status === 'recommended' && before.status !== 'recommended') lines.push('A destination that meets your listed requirements is available.');
   }
