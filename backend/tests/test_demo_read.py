@@ -110,6 +110,16 @@ def test_demo_reads_fail_closed_without_demo_configuration(tmp_path, monkeypatch
         assert response.status_code == 404
         assert response.json()["error"]["code"] == "demo_not_configured"
 
+    # A normal application database is not a demo source even if it has the schema and disaster.
+    unmarked = tmp_path / "unmarked.sqlite3"
+    monkeypatch.setenv("DATABASE_PATH", str(unmarked))
+    asyncio.run(initialize_schema())
+    monkeypatch.setenv("DEMO_DATABASE_PATH", str(unmarked))
+    with TestClient(app=app) as client:
+        response = client.get("/api/demo/disasters")
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "demo_not_configured"
+
 
 def test_demo_reads_exclude_same_disaster_records_from_the_application_database(
     tmp_path, monkeypatch

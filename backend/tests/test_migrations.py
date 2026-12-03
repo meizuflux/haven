@@ -27,7 +27,7 @@ def test_legacy_database_is_migrated_once_without_losing_data():
             await migrate_database(connection)
 
             version = await (await connection.execute("PRAGMA user_version")).fetchone()
-            assert version == (4,)
+            assert version == (5,)
             tables = await (
                 await connection.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
@@ -38,6 +38,7 @@ def test_legacy_database_is_migrated_once_without_losing_data():
             assert ("activity",) in tables
             assert ("broadcast_targets",) in tables
             assert ("hurricane_status",) in tables
+            assert ("demo_seed",) in tables
             assert not {
                 ("organizations",),
                 ("resource_types",),

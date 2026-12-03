@@ -18,6 +18,7 @@ DEMO_ACCOUNTS = (
     ("gov@gov.com", "operator", "gov"),
 )
 DEMO_FAMILY_ID = "family_0000"
+DEMO_SEED_VERSION = 1
 # Matches WHEELCHAIR_YES in app/src/resident/api.ts so the household app shows the need as confirmed.
 DEMO_FAMILY_ACCESSIBILITY = "Wheelchair-accessible entrance needed"
 # Home of the demo household: golden_gate_estates.json households[61]. Its nearest shelter by
@@ -122,6 +123,10 @@ async def _seed_golden_gate_scenario(locations: dict) -> None:
                     DEMO_AREA,
                     stamp,
                 ),
+            )
+            await connection.execute(
+                "INSERT INTO demo_seed (disaster_id, seed_version, created_at) VALUES (?, ?, ?)",
+                (DEMO_DISASTER_ID, DEMO_SEED_VERSION, stamp),
             )
             for shelter in demo_shelter_snapshots(locations):
                 await connection.execute(

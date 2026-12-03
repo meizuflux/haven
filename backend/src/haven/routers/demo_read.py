@@ -55,6 +55,16 @@ def demo_connection_path():
 @asynccontextmanager
 async def demo_connect():
     async with connect_to(demo_connection_path()) as connection:
+        try:
+            marker = await (
+                await connection.execute(
+                    "SELECT 1 FROM demo_seed WHERE disaster_id = ?", (DEMO_DISASTER_ID,)
+                )
+            ).fetchone()
+        except Exception:
+            marker = None
+        if marker is None:
+            error(404, "demo_not_configured", "The public demo is not configured on this server.")
         yield connection
 
 
