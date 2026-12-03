@@ -2,13 +2,13 @@
 //
 // Run with: node --test scripts/demo-smoke/run.test.mjs
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { freePort, startBackend } from './run.mjs'
+import { freePort, startBackend, stopProcess } from './run.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = resolve(HERE, '../..')
@@ -111,6 +111,65 @@ test('a backend that exits before health is detected without waiting for the ful
       /Backend exited before becoming healthy \(code 3,/,
     )
     assert.ok(Date.now() - started < 5_000, 'early backend exit was not detected promptly')
+  } finally {
+    rmSync(runtime, { recursive: true, force: true })
+  }
+})
+
+test('a backend spawn error fails promptly without a cleanup error', async () => {
+  const runtime = temporaryRuntime()
+  try {
+    const started = Date.now()
+    await assert.rejects(
+      startBackend({
+        command: join(runtime, 'missing-uv-binary'),
+        args: [],
+        cwd: runtime,
+        appDatabase: join(runtime, 'app.sqlite3'),
+        demoDatabase: join(runtime, 'demo.sqlite3'),
+        port: await freePort(),
+        healthTimeoutMs: 10_000,
+      }),
+      /Backend failed to spawn:/,
+    )
+    assert.ok(Date.now() - started < 5_000, 'spawn failure waited for the health timeout')
+  } finally {
+    rmSync(runtime, { recursive: true, force: true })
+  }
+})
+
+test('stopProcess kills a TERM-resistant child after the group leader exits', { skip: process.platform === 'win32' }, async () => {
+  const runtime = temporaryRuntime()
+  const childPidFile = join(runtime, 'child.pid')
+  try {
+    const childScript = [
+      "const { writeFileSync } = require('node:fs')",
+      "process.on('SIGTERM', () => {})",
+      `writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid))`,
+      'setInterval(() => {}, 1000)',
+    ].join(';')
+    const leaderScript = [
+      "const { spawn } = require('node:child_process')",
+      `spawn(process.execPath, ['-e', ${JSON.stringify(childScript)}], { stdio: 'ignore' }).unref()`,
+    ].join(';')
+    const leader = spawn(process.execPath, ['-e', leaderScript], { detached: true, stdio: 'ignore' })
+    try {
+      const deadline = Date.now() + 5_000
+      while (!existsSync(childPidFile) && Date.now() < deadline) await sleep(20)
+      assert.ok(existsSync(childPidFile), 'forked child did not start')
+      const childPid = Number(readFileSync(childPidFile, 'utf8'))
+      await new Promise((done) => (leader.exitCode !== null ? done() : leader.once('exit', done)))
+      assert.ok(alive(childPid), 'TERM-resistant child did not outlive its group leader')
+
+      await stopProcess(leader, { graceMs: 300 })
+      assert.ok(await waitForExit(childPid), `TERM-resistant child ${childPid} survived cleanup`)
+    } finally {
+      try {
+        process.kill(-leader.pid, 'SIGKILL')
+      } catch {
+        /* already gone */
+      }
+    }
   } finally {
     rmSync(runtime, { recursive: true, force: true })
   }

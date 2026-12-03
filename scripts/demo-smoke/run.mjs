@@ -100,38 +100,79 @@ function processRunning(proc) {
   return Boolean(proc) && proc.pid != null && proc.exitCode === null && proc.signalCode === null
 }
 
-function killProcessGroup(proc, signal) {
-  if (!processRunning(proc)) return
+function groupExists(pgid) {
+  if (!pgid) return false
   try {
-    // The backend is spawned detached so uv and its uvicorn child share a process group. Killing
-    // the group prevents an orphaned uvicorn from holding the port after an early harness failure.
-    if (process.platform === 'win32') proc.kill(signal)
-    else process.kill(-proc.pid, signal)
-  } catch {
-    try {
-      proc.kill(signal)
-    } catch {
-      /* already gone */
-    }
+    process.kill(-pgid, 0)
+    return true
+  } catch (error) {
+    // EPERM still means the group exists; any other error means it is gone.
+    return error.code === 'EPERM'
   }
 }
 
+function signalGroup(pgid, signal) {
+  if (!pgid) return false
+  try {
+    process.kill(-pgid, signal)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function waitForGroupExit(pgid, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (!groupExists(pgid)) return true
+    await sleep(Math.min(50, Math.max(1, deadline - Date.now())))
+  }
+  return !groupExists(pgid)
+}
+
 /**
- * Stop a process and its children, waiting for exit before falling back to SIGKILL. Best effort by
- * design: teardown must never replace the error that ended the run.
+ * Stop a process and its children. On POSIX the detached child PID is the process-group ID, so
+ * keep signalling that group even after the leader exits: a uvicorn child can outlive uv. Best
+ * effort by design: teardown must never replace the error that ended the run.
  */
 export async function stopProcess(proc, { graceMs = PROCESS_GRACE_MS } = {}) {
-  if (!processRunning(proc)) return
-  const exited = new Promise((done) => proc.once('exit', done))
-  killProcessGroup(proc, 'SIGTERM')
-  const force = setTimeout(() => killProcessGroup(proc, 'SIGKILL'), graceMs)
-  force.unref?.()
-  try {
-    await Promise.race([exited, sleep(graceMs + 2_000)])
-  } finally {
-    clearTimeout(force)
+  if (!proc) return
+  if (process.platform === 'win32') {
+    if (!processRunning(proc)) return
+    const exited = new Promise((done) => proc.once('exit', done))
+    try {
+      proc.kill('SIGTERM')
+    } catch {
+      /* already gone */
+    }
+    const force = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL')
+      } catch {
+        /* already gone */
+      }
+    }, graceMs)
+    force.unref?.()
+    try {
+      await Promise.race([exited, sleep(graceMs + 2_000)])
+    } finally {
+      clearTimeout(force)
+    }
+    try {
+      proc.kill('SIGKILL')
+    } catch {
+      /* already gone */
+    }
+    return
   }
-  killProcessGroup(proc, 'SIGKILL')
+
+  const pgid = proc.pid
+  if (!pgid || !groupExists(pgid)) return
+  signalGroup(pgid, 'SIGTERM')
+  if (await waitForGroupExit(pgid, graceMs)) return
+  // The leader may already be gone while a resistant child still holds the group open.
+  signalGroup(pgid, 'SIGKILL')
+  await waitForGroupExit(pgid, 2_000)
 }
 
 function ensureNodeModules(app) {
@@ -473,367 +514,362 @@ export async function main() {
 
     let pageA = null
     let pageB = null
-    try {
-      log('\n== Same-origin backend ==')
-      await check('backend health on the demo origin', async () => {
-        const response = await fetch(`${origin}/health`)
-        const body = await response.json()
-        assert(response.status === 200 && body.status === 'ok', `unexpected health response ${response.status} ${JSON.stringify(body)}`)
-        return `${response.status} ${JSON.stringify(body)}`
-      })
-      await check('seeded demo API is reachable through the origin', async () => {
-        const response = await api(origin, '/api/demo/disasters')
-        const ids = Array.isArray(response.body?.disasters) ? response.body.disasters.map((item) => item.id) : []
-        assert(response.status === 200, `unexpected demo disasters response ${response.status}`)
-        assert(ids.includes(baseline.disaster.id), `seeded disaster ${baseline.disaster.id} missing from ${JSON.stringify(ids)}`)
-        return `${response.status} ${ids.join(',')}`
-      })
-      await check('demo reads are isolated and protected routes stay closed', async () => {
-        const demo = await api(origin, `/api/demo/disasters/${baseline.disaster.id}/families?limit=1`)
-        assert(demo.status === 200 && demo.body?.total === baseline.householdCount, 'demo family list is not scoped to the seeded disaster')
-        // The ordinary application database was initialized empty and must not feed demo reads.
-        const application = await api(backend.origin, '/api/disasters')
-        assert(application.status === 200 && Array.isArray(application.body?.disasters), 'application disasters route failed')
-        assert(application.body.disasters.length === 0, 'the application database was unexpectedly seeded')
-        // Probe the backend directly so the intentionally unauthorized calls do not pollute the
-        // browser/origin request log used as network evidence below.
-        const other = await api(backend.origin, '/api/demo/disasters/another-disaster/families')
-        assert(other.status === 404, `non-demo disaster leaked through the demo route: ${other.status}`)
-        const protectedFamily = await api(backend.origin, `/api/families/${DEMO_RESIDENT_ID}`)
-        assert(protectedFamily.status === 401, `protected family route is open without a token: ${protectedFamily.status}`)
-        const protectedPreview = await api(backend.origin, `/api/disasters/${baseline.disaster.id}/evacuation/preview`)
-        assert(protectedPreview.status === 401, `operator preview is open without a token: ${protectedPreview.status}`)
-        return 'demo 200, empty application DB isolated, other disaster 404, protected family/preview 401'
-      })
+    log('\n== Same-origin backend ==')
+    await check('backend health on the demo origin', async () => {
+      const response = await fetch(`${origin}/health`)
+      const body = await response.json()
+      assert(response.status === 200 && body.status === 'ok', `unexpected health response ${response.status} ${JSON.stringify(body)}`)
+      return `${response.status} ${JSON.stringify(body)}`
+    })
+    await check('seeded demo API is reachable through the origin', async () => {
+      const response = await api(origin, '/api/demo/disasters')
+      const ids = Array.isArray(response.body?.disasters) ? response.body.disasters.map((item) => item.id) : []
+      assert(response.status === 200, `unexpected demo disasters response ${response.status}`)
+      assert(ids.includes(baseline.disaster.id), `seeded disaster ${baseline.disaster.id} missing from ${JSON.stringify(ids)}`)
+      return `${response.status} ${ids.join(',')}`
+    })
+    await check('demo reads are isolated and protected routes stay closed', async () => {
+      const demo = await api(origin, `/api/demo/disasters/${baseline.disaster.id}/families?limit=1`)
+      assert(demo.status === 200 && demo.body?.total === baseline.householdCount, 'demo family list is not scoped to the seeded disaster')
+      // The ordinary application database was initialized empty and must not feed demo reads.
+      const application = await api(backend.origin, '/api/disasters')
+      assert(application.status === 200 && Array.isArray(application.body?.disasters), 'application disasters route failed')
+      assert(application.body.disasters.length === 0, 'the application database was unexpectedly seeded')
+      // Probe the backend directly so the intentionally unauthorized calls do not pollute the
+      // browser/origin request log used as network evidence below.
+      const other = await api(backend.origin, '/api/demo/disasters/another-disaster/families')
+      assert(other.status === 404, `non-demo disaster leaked through the demo route: ${other.status}`)
+      const protectedFamily = await api(backend.origin, `/api/families/${DEMO_RESIDENT_ID}`)
+      assert(protectedFamily.status === 401, `protected family route is open without a token: ${protectedFamily.status}`)
+      const protectedPreview = await api(backend.origin, `/api/disasters/${baseline.disaster.id}/evacuation/preview`)
+      assert(protectedPreview.status === 401, `operator preview is open without a token: ${protectedPreview.status}`)
+      return 'demo 200, empty application DB isolated, other disaster 404, protected family/preview 401'
+    })
 
-      pageA = await launchBrowser()
-      state.pageA = pageA
-      log('\n== Browser A: landing, compare, initiate, resident, reload, reset ==')
+    pageA = await launchBrowser()
+    state.pageA = pageA
+    log('\n== Browser A: landing, compare, initiate, resident, reload, reset ==')
 
-      await check('landing page renders the public entry points', async () => {
-        await pageA.goto(`${origin}/`)
-        await pageA.waitFor('document.body.innerText.includes("One order.")', { label: 'landing hero' })
-        const text = await pageA.text()
-        for (const expected of ['One order.', 'Start the walkthrough', 'Resident view', 'No sign-in', 'Synthetic data']) {
-          assert(text.includes(expected), `landing is missing ${JSON.stringify(expected)}`)
-        }
-        const links = await pageA.evaluate('Array.from(document.querySelectorAll("a")).map((a) => a.href)')
-        assert(links.includes(`${origin}/demo/operator`), 'landing has no /demo/operator link')
-        await pageA.screenshot(join(ARTIFACTS, '01-landing.png'))
-        return 'hero, both entry links, three demo facts'
-      })
-
-      await check('operator dashboard mounts inside the demo shell', async () => {
-        await pageA.goto(`${origin}/demo/operator`)
-        await waitFrame(pageA, DASH, 'All clear')
-        await waitFrame(pageA, DASH, 'Initiate hurricane')
-        const text = await pageA.frameText(DASH)
-        assert(text.includes(baseline.disaster.name), 'dashboard does not show the seeded disaster')
-        assert(!/sign in/i.test(text), 'operator dashboard still asks for a sign-in')
-        const passwordInputs = await pageA.evaluate(
-          `document.querySelector(${JSON.stringify(DASH)})?.contentDocument?.querySelectorAll('input[type="password"]').length ?? 0`,
-        )
-        assert(passwordInputs === 0, 'operator dashboard rendered a password field')
-        return 'peace dashboard at /dashboard/ with no sign-in gate'
-      })
-
-      await check('evacuation comparison shows measured nearest-vs-personalized totals', async () => {
-        await pageA.clickText('Evacuation preview', { frame: DASH })
-        await waitFrame(pageA, DASH, 'Nearest shelter vs Haven', 90_000)
-        const headline = `Haven meets every listed need: 0 vs ${naiveUnmet.toLocaleString()} households with unmet needs`
-        await waitFrame(pageA, DASH, headline, 90_000)
-        const text = await pageA.frameText(DASH)
-        assert(personalizedUnmet === 0, `API personalized unmet total is ${personalizedUnmet}, expected 0`)
-        assert(text.includes('Households with unmet needs'), 'comparison table is missing')
-        assert(text.includes(`${baseline.householdCount.toLocaleString()} households`), 'comparison household count is missing')
-        await pageA.screenshot(join(ARTIFACTS, '02-compare.png'))
-        return `${headline}; ${baseline.householdCount} households from the live API preview`
-      })
-
-      await check('operator initiates the hurricane and broadcasts to all households', async () => {
-        await pageA.clickText('Initiate hurricane', { frame: DASH })
-        await waitFrame(pageA, DASH, 'Publishes a critical evacuation broadcast')
-        await pageA.clickText('Initiate', { frame: DASH })
-        await waitFrame(pageA, DASH, 'Evacuation active')
-        await waitFrame(pageA, DASH, `${hurricaneName} · Cat ${hurricaneCategory}`)
-        assert(!(await pageA.frameText(DASH)).includes('Publishes a critical evacuation broadcast'), 'initiate dialog stayed open')
-        await pageA.screenshot(join(ARTIFACTS, '03-initiated.png'))
-        return `${broadcastTitle}; status active in this browser`
-      })
-
-      await check('resident view shows the broadcast above the matching assigned shelter', async () => {
-        await pageA.clickText('Resident view')
-        await pageA.waitFor('location.pathname === "/demo/resident"', { label: '/demo/resident route' })
-        await waitFrame(pageA, RES, 'Your assigned shelter')
-        await waitFrame(pageA, RES, broadcastTitle)
-        await waitFrame(pageA, RES, expectedShelter)
-        const text = await pageA.frameText(RES)
-        assert(text.includes('OFFICIAL INSTRUCTION · MANDATORY'), 'resident does not show a mandatory official instruction')
-        assert(text.includes('Recommended for you'), 'resident does not show the recommendation card')
-        assert(!text.includes('Set up your household'), 'resident still asks for onboarding')
-        assert(!/sign in/i.test(text), 'resident still asks for a sign-in')
-        assert(text.indexOf(broadcastTitle) < text.indexOf(expectedShelter), 'broadcast is not above the assigned shelter')
-        const overlay = await pageA.evaluate('JSON.parse(localStorage.getItem("haven.demo.scenario.v1") || "null")')
-        assert(overlay?.hurricane?.phase === 'active', 'browser overlay did not record the active hurricane')
-        assert(overlay?.hurricane_update_id, 'browser overlay did not record the broadcast id')
-        await pageA.screenshot(join(ARTIFACTS, '04-resident.png'))
-        return `${broadcastTitle} above ${expectedShelterId} ${expectedShelter}`
-      })
-
-      await check('shelter-targeted broadcast for another shelter does not leak to the demo resident', async () => {
-        const otherBroadcast = 'Shelter 08 parking update'
-        await pageA.clickText('Operator dashboard')
-        await pageA.clickText('Broadcasts', { frame: DASH })
-        await waitFrame(pageA, DASH, 'New broadcast')
-        const sentOther = await pageA.evaluate(`(() => {
-          const doc = document.querySelector(${JSON.stringify(DASH)})?.contentDocument;
-          if (!doc) return false;
-          const form = doc.querySelector('form.hx-compose');
-          if (!form) return false;
-          const titleInput = form.querySelector('input');
-          const messageInput = form.querySelector('textarea');
-          const selects = form.querySelectorAll('select');
-          const targetSelect = selects[selects.length - 1];
-          if (!titleInput || !messageInput || !targetSelect) return false;
-          const setVal = (el, v) => {
-            const proto = el instanceof doc.defaultView.HTMLTextAreaElement
-              ? doc.defaultView.HTMLTextAreaElement.prototype
-              : doc.defaultView.HTMLInputElement.prototype;
-            const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-            desc.set.call(el, v);
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-          };
-          setVal(titleInput, ${JSON.stringify(otherBroadcast)});
-          setVal(messageInput, 'Move vehicles to the east lot.');
-          const opt = Array.from(targetSelect.options).find((o) => o.value && o.value !== ${JSON.stringify(expectedShelterId)});
-          if (!opt) return false;
-          const sDesc = Object.getOwnPropertyDescriptor(doc.defaultView.HTMLSelectElement.prototype, 'value');
-          sDesc.set.call(targetSelect, opt.value);
-          targetSelect.dispatchEvent(new Event('change', { bubbles: true }));
-          return opt.value;
-        })()`)
-        assert(sentOther, 'could not populate shelter-targeted broadcast form')
-        await pageA.clickText('Send info broadcast', { frame: DASH })
-        await waitFrame(pageA, DASH, otherBroadcast)
-        await pageA.clickText('Resident view')
-        await waitFrame(pageA, RES, broadcastTitle)
-        await pageA.clickText('Updates', { frame: RES })
-        await waitFrame(pageA, RES, broadcastTitle)
-        assert(!(await pageA.frameText(RES)).includes(otherBroadcast), 'shelter-targeted broadcast leaked to unrelated resident')
-        await pageA.clickText('Plan', { frame: RES })
-        return `broadcast targeted to ${sentOther} excluded from ${DEMO_RESIDENT_ID} (${expectedShelterId})`
-      })
-
-      await check('resident help message reaches operator Family reports and plan-affecting edits stay disabled', async () => {
-        const helpMessage = 'Need water at home'
-        await pageA.clickText('Messages', { frame: RES })
-        await waitFrame(pageA, RES, 'Messages go to the coordination team')
-        const typed = await pageA.evaluate(`(() => {
-          const doc = document.querySelector(${JSON.stringify(RES)})?.contentDocument;
-          const ta = doc?.querySelector('textarea[aria-label="Message the coordination desk"], textarea');
-          if (!ta) return false;
-          const desc = Object.getOwnPropertyDescriptor(doc.defaultView.HTMLTextAreaElement.prototype, 'value');
-          desc.set.call(ta, ${JSON.stringify(helpMessage)});
-          ta.dispatchEvent(new Event('input', { bubbles: true }));
-          const send = doc.querySelector('[aria-label="Send message"]');
-          if (!send) return false;
-          send.click();
-          return true;
-        })()`)
-        assert(typed, 'could not send message in resident composer')
-        await waitFrame(pageA, RES, helpMessage)
-        await waitFrame(pageA, RES, 'Sent')
-
-        await pageA.clickText('Operator dashboard')
-        await pageA.clickText('Family reports', { frame: DASH })
-        await waitFrame(pageA, DASH, helpMessage)
-
-        await pageA.clickText('Families', { frame: DASH })
-        await waitFrame(pageA, DASH, 'family_0001')
-        const recomputeDisabled = await pageA.evaluate(`(() => {
-          const doc = document.querySelector(${JSON.stringify(DASH)})?.contentDocument;
-          const btn = Array.from(doc?.querySelectorAll('button') || []).find((el) => el.innerText.includes('Recompute all plans'));
-          return !!btn?.disabled;
-        })()`)
-        assert(recomputeDisabled, 'Recompute all plans should be disabled in demo mode')
-        await pageA.clickText('Resident view')
-        await pageA.clickText('Plan', { frame: RES })
-        return 'resident help message synced to operator Family reports; Recompute all plans disabled'
-      })
-
-      await check('reload preserves the active order in both views', async () => {
-        await pageA.reload()
-        await waitFrame(pageA, RES, broadcastTitle)
-        await waitFrame(pageA, RES, expectedShelter)
-        await pageA.clickText('Operator dashboard')
-        await waitFrame(pageA, DASH, 'Evacuation active')
-        await pageA.clickText('Resident view')
-        await waitFrame(pageA, RES, broadcastTitle)
-        const overlay = await pageA.evaluate('JSON.parse(localStorage.getItem("haven.demo.scenario.v1") || "null")')
-        assert(overlay?.hurricane?.phase === 'active', 'active state did not survive reload')
-        return 'resident and operator frames still active after reload and view switching'
-      })
-
-      log('\n== Browser B: independent browser profile ==')
-      pageB = await launchBrowser()
-      state.pageB = pageB
-      await check('a second browser profile sees the untouched baseline', async () => {
-        await pageB.goto(`${origin}/demo/operator`)
-        await waitFrame(pageB, DASH, 'All clear')
-        const dash = await pageB.frameText(DASH)
-        assert(!dash.includes('Evacuation active'), "second browser inherited the first browser's active order")
-        await pageB.goto(`${origin}/demo/resident`)
-        await waitFrame(pageB, RES, 'Your assigned shelter')
-        const resident = await pageB.frameText(RES)
-        assert(!resident.includes(broadcastTitle), "second browser inherited the first browser's broadcast")
-        assert(!resident.includes('OFFICIAL INSTRUCTION'), 'second browser inherited an official instruction')
-        assert(resident.includes(expectedShelter), 'baseline resident plan is missing its shelter')
-        const overlay = await pageB.evaluate('JSON.parse(localStorage.getItem("haven.demo.scenario.v1") || "null")')
-        assert(!overlay?.hurricane || overlay.hurricane.phase === 'peace', 'second browser overlay is not at peace')
-        await pageB.screenshot(join(ARTIFACTS, '05-second-browser-baseline.png'))
-        return 'peace, no broadcast, baseline shelter, no active overlay'
-      })
-
-      await check('direct links and legacy redirects resolve on the single origin', async () => {
-        await pageB.goto(`${origin}/dashboard/evacuation-preview`)
-        await pageB.waitFor('document.body.innerText.includes("Nearest shelter vs Haven")', {
-          label: 'direct /dashboard/evacuation-preview',
-          timeoutMs: 90_000,
-        })
-        await pageB.goto(`${origin}/families/${DEMO_RESIDENT_ID}`)
-        await pageB.waitFor(`location.pathname === "/dashboard/families/${DEMO_RESIDENT_ID}"`, {
-          label: 'legacy family redirect',
-        })
-        await pageB.waitFor(`document.body.innerText.includes("Family ${DEMO_RESIDENT_ID}")`, {
-          label: 'redirected family detail',
-        })
-        const editDisabled = await pageB.evaluate(`(() => {
-          const btn = Array.from(document.querySelectorAll('button')).find((el) => el.innerText.includes('Edit profile'));
-          return !!btn?.disabled;
-        })()`)
-        assert(editDisabled, 'Edit profile should be disabled in demo mode')
-        await pageB.goto(`${origin}/resident`)
-        await pageB.waitFor('location.pathname === "/resident/" && document.body.innerText.includes("Your assigned shelter")', {
-          label: 'direct /resident redirect',
-        })
-        await pageB.goto(`${origin}/resident/check`)
-        await pageB.waitFor('document.body.innerText.includes("Your assigned shelter")', {
-          label: 'direct /resident/check catch-all',
-        })
-        return '/dashboard/evacuation-preview, legacy /families/:id redirect, /resident -> /resident/, /resident/check'
-      })
-
-      await check('reset restores both frames and keeps the baseline intact', async () => {
-        await pageA.clickText('Resident view')
-        await waitFrame(pageA, RES, broadcastTitle)
-        await pageA.clickText('Reset demo')
-        await pageA.waitFor('document.body.innerText.includes("Restart the demo?")', { label: 'reset confirmation' })
-        await pageA.clickText('Restart demo')
-        await waitFrameMissing(pageA, RES, broadcastTitle)
-        await waitFrameMissing(pageA, RES, 'OFFICIAL INSTRUCTION')
-        await waitFrame(pageA, RES, expectedShelter)
-        await waitFrame(pageA, DASH, 'All clear')
-        await waitFrameMissing(pageA, DASH, 'Evacuation active')
-        const overlay = await pageA.evaluate('JSON.parse(localStorage.getItem("haven.demo.scenario.v1") || "null")')
-        assert(!overlay?.hurricane || overlay.hurricane.phase === 'peace', 'reset overlay is not at peace')
-        await pageA.screenshot(join(ARTIFACTS, '06-reset.png'))
-        return 'both views back to peace, assigned shelter retained, no broadcast'
-      })
-
-      await check('shared seeded baseline is unchanged after the walkthrough', async () => {
-        const after = await readBaseline(origin)
-        assert(after.fingerprint === baseline.fingerprint, 'the seeded database changed during the browser walkthrough')
-        assert(after.householdCount === baseline.householdCount, 'household count changed')
-        assert(after.stable.hurricane.phase === 'peace', 'seeded hurricane status was mutated')
-        await pageB.goto(`${origin}/demo/operator`)
-        await waitFrame(pageB, DASH, 'All clear')
-        assert(!(await pageB.frameText(DASH)).includes('Evacuation active'), 'second browser was affected by the first browser reset')
-        return `baseline fingerprint ${baseline.fingerprint.slice(0, 16)}… unchanged across reload and reset`
-      })
-
-      log('\n== Network evidence ==')
-      await check('walkthrough read the public demo API and never used a seed JSON fallback', async () => {
-        const resources = await pageA.evaluate(`(() => {
-          const paths = [];
-          for (const frame of document.querySelectorAll('iframe')) {
-            try {
-              for (const entry of frame.contentWindow.performance.getEntriesByType('resource')) paths.push(new URL(entry.name).pathname);
-            } catch {}
-          }
-          return Array.from(new Set(paths));
-        })()`)
-        const apiPaths = server.requests.map((entry) => entry.path)
-        for (const expected of [
-          '/api/demo/disasters',
-          `/api/demo/families/${DEMO_RESIDENT_ID}`,
-          `/api/demo/families/${DEMO_RESIDENT_ID}/plan`,
-          `/api/demo/disasters/${baseline.disaster.id}/families`,
-        ]) {
-          assert(apiPaths.some((path) => path === expected || path.startsWith(expected)), `no ${expected} request reached the origin`)
-        }
-        assert(resources.some((path) => path.startsWith('/api/demo/')), 'the browser did not use the public demo routes')
-        assert(!resources.some((path) => /^\/demo\/.*\.json$/.test(path)), `seed JSON was requested: ${resources.filter((path) => path.endsWith('.json')).join(',')}`)
-        assert(!apiPaths.some((path) => /^\/demo\/.*\.json$/.test(path)), 'the origin served a seed JSON fallback')
-        assert(!apiPaths.some((path) => path === '/demo/v1/seed.json'), 'legacy v1 seed path was requested')
-        assert(!apiPaths.some((path) => path === '/demo/seed.v1.json'), 'flat seed fallback was requested')
-        return `${apiPaths.filter((path) => path.startsWith('/api/')).length} API request(s), public demo routes used, 0 seed JSON requests`
-      })
-
-      await check('clean browser needed no login and the walkthrough wrote nothing to the shared API', async () => {
-        const apiRequests = server.requests.filter((entry) => entry.path.startsWith('/api/'))
-        const methods = Array.from(new Set(apiRequests.map((entry) => entry.method))).sort()
-        assert(methods.length === 1 && methods[0] === 'GET', `non-read API methods reached the server: ${methods.join(',')}`)
-        assert(apiRequests.every((entry) => entry.path.startsWith('/api/demo/')), 'a browser read escaped the isolated demo routes')
-        assert(!apiRequests.some((entry) => entry.path === '/api/auth/login'), 'the browser called the login endpoint')
-        assert(!apiRequests.some((entry) => entry.path.includes('/hurricane/initiate')), 'the browser called the shared initiate endpoint')
-        assert(!apiRequests.some((entry) => entry.path === '/api/families' || entry.path.startsWith('/api/families/')), 'the browser called the protected family routes')
-        assert(apiRequests.every((entry) => entry.status === 200), 'an API request failed')
-        return `${apiRequests.length} GET-only /api/demo requests; no login, initiate, or family write`
-      })
-
-      await check('both final builds and their assets were served from the single origin', async () => {
-        const requested = new Set(server.requests.map((entry) => entry.path))
-        for (const path of ['/dashboard/', '/resident/']) {
-          assert(requested.has(path), `no request for ${path} reached the origin`)
-        }
-        const residentAssets = server.requests.filter((entry) => entry.path.startsWith('/resident/_expo/static/'))
-        assert(residentAssets.length > 0, 'resident bundle was not served under /resident/_expo/')
-        assert(residentAssets.every((entry) => entry.status === 200), 'a resident asset failed to load')
-        const dashboardAssets = server.requests.filter((entry) => entry.path.startsWith('/assets/'))
-        assert(dashboardAssets.length > 0, 'dashboard bundle was not served from /assets/')
-        assert(dashboardAssets.every((entry) => entry.status === 200), 'a dashboard asset failed to load')
-        return `${dashboardAssets.length} dashboard assets, ${residentAssets.length} resident assets, 0 failures`
-      })
-
-      await check('no uncaught runtime exceptions in the walkthrough browsers', async () => {
-        assert(pageA.exceptions.length === 0, `browser A exceptions: ${pageA.exceptions.join(' | ')}`)
-        assert(pageB.exceptions.length === 0, `browser B exceptions: ${pageB.exceptions.join(' | ')}`)
-        return `0 exceptions, ${pageA.consoleErrors.length + pageB.consoleErrors.length} console error(s)`
-      })
-
-      state.stage = 'report'
-      const report = {
-        ...reportEnvelope(state, 'passed'),
-        finished_at: new Date().toISOString(),
-        baseline: {
-          disaster_id: baseline.disaster.id,
-          resident_family_id: DEMO_RESIDENT_ID,
-          resident_shelter_id: expectedShelterId,
-          resident_shelter_name: expectedShelter,
-          households: baseline.householdCount,
-          nearest_unmet_households: naiveUnmet,
-          haven_unmet_households: personalizedUnmet,
-          fingerprint: baseline.fingerprint,
-        },
-        builds: { frontend: frontendDist, resident: residentDist, origin_root: WWW },
+    await check('landing page renders the public entry points', async () => {
+      await pageA.goto(`${origin}/`)
+      await pageA.waitFor('document.body.innerText.includes("One order.")', { label: 'landing hero' })
+      const text = await pageA.text()
+      for (const expected of ['One order.', 'Start the walkthrough', 'Resident view', 'No sign-in', 'Synthetic data']) {
+        assert(text.includes(expected), `landing is missing ${JSON.stringify(expected)}`)
       }
-      writeReport(report)
-      log(`\nAll ${checks.length} checks passed. Report: ${REPORT}`)
-      log(`Screenshots: ${ARTIFACTS}`)
-    } catch (error) {
-      state.stage = state.stage === 'report' ? 'report' : 'browser'
-      throw error
+      const links = await pageA.evaluate('Array.from(document.querySelectorAll("a")).map((a) => a.href)')
+      assert(links.includes(`${origin}/demo/operator`), 'landing has no /demo/operator link')
+      await pageA.screenshot(join(ARTIFACTS, '01-landing.png'))
+      return 'hero, both entry links, three demo facts'
+    })
+
+    await check('operator dashboard mounts inside the demo shell', async () => {
+      await pageA.goto(`${origin}/demo/operator`)
+      await waitFrame(pageA, DASH, 'All clear')
+      await waitFrame(pageA, DASH, 'Initiate hurricane')
+      const text = await pageA.frameText(DASH)
+      assert(text.includes(baseline.disaster.name), 'dashboard does not show the seeded disaster')
+      assert(!/sign in/i.test(text), 'operator dashboard still asks for a sign-in')
+      const passwordInputs = await pageA.evaluate(
+        `document.querySelector(${JSON.stringify(DASH)})?.contentDocument?.querySelectorAll('input[type="password"]').length ?? 0`,
+      )
+      assert(passwordInputs === 0, 'operator dashboard rendered a password field')
+      return 'peace dashboard at /dashboard/ with no sign-in gate'
+    })
+
+    await check('evacuation comparison shows measured nearest-vs-personalized totals', async () => {
+      await pageA.clickText('Evacuation preview', { frame: DASH })
+      await waitFrame(pageA, DASH, 'Nearest shelter vs Haven', 90_000)
+      const headline = `Haven meets every listed need: 0 vs ${naiveUnmet.toLocaleString()} households with unmet needs`
+      await waitFrame(pageA, DASH, headline, 90_000)
+      const text = await pageA.frameText(DASH)
+      assert(personalizedUnmet === 0, `API personalized unmet total is ${personalizedUnmet}, expected 0`)
+      assert(text.includes('Households with unmet needs'), 'comparison table is missing')
+      assert(text.includes(`${baseline.householdCount.toLocaleString()} households`), 'comparison household count is missing')
+      await pageA.screenshot(join(ARTIFACTS, '02-compare.png'))
+      return `${headline}; ${baseline.householdCount} households from the live API preview`
+    })
+
+    await check('operator initiates the hurricane and broadcasts to all households', async () => {
+      await pageA.clickText('Initiate hurricane', { frame: DASH })
+      await waitFrame(pageA, DASH, 'Publishes a critical evacuation broadcast')
+      await pageA.clickText('Initiate', { frame: DASH })
+      await waitFrame(pageA, DASH, 'Evacuation active')
+      await waitFrame(pageA, DASH, `${hurricaneName} · Cat ${hurricaneCategory}`)
+      assert(!(await pageA.frameText(DASH)).includes('Publishes a critical evacuation broadcast'), 'initiate dialog stayed open')
+      await pageA.screenshot(join(ARTIFACTS, '03-initiated.png'))
+      return `${broadcastTitle}; status active in this browser`
+    })
+
+    await check('resident view shows the broadcast above the matching assigned shelter', async () => {
+      await pageA.clickText('Resident view')
+      await pageA.waitFor('location.pathname === "/demo/resident"', { label: '/demo/resident route' })
+      await waitFrame(pageA, RES, 'Your assigned shelter')
+      await waitFrame(pageA, RES, broadcastTitle)
+      await waitFrame(pageA, RES, expectedShelter)
+      const text = await pageA.frameText(RES)
+      assert(text.includes('OFFICIAL INSTRUCTION · MANDATORY'), 'resident does not show a mandatory official instruction')
+      assert(text.includes('Recommended for you'), 'resident does not show the recommendation card')
+      assert(!text.includes('Set up your household'), 'resident still asks for onboarding')
+      assert(!/sign in/i.test(text), 'resident still asks for a sign-in')
+      assert(text.indexOf(broadcastTitle) < text.indexOf(expectedShelter), 'broadcast is not above the assigned shelter')
+      const overlay = await pageA.evaluate('JSON.parse(localStorage.getItem("haven.demo.scenario.v1") || "null")')
+      assert(overlay?.hurricane?.phase === 'active', 'browser overlay did not record the active hurricane')
+      assert(overlay?.hurricane_update_id, 'browser overlay did not record the broadcast id')
+      await pageA.screenshot(join(ARTIFACTS, '04-resident.png'))
+      return `${broadcastTitle} above ${expectedShelterId} ${expectedShelter}`
+    })
+
+    await check('shelter-targeted broadcast for another shelter does not leak to the demo resident', async () => {
+      const otherBroadcast = 'Shelter 08 parking update'
+      await pageA.clickText('Operator dashboard')
+      await pageA.clickText('Broadcasts', { frame: DASH })
+      await waitFrame(pageA, DASH, 'New broadcast')
+      const sentOther = await pageA.evaluate(`(() => {
+        const doc = document.querySelector(${JSON.stringify(DASH)})?.contentDocument;
+        if (!doc) return false;
+        const form = doc.querySelector('form.hx-compose');
+        if (!form) return false;
+        const titleInput = form.querySelector('input');
+        const messageInput = form.querySelector('textarea');
+        const selects = form.querySelectorAll('select');
+        const targetSelect = selects[selects.length - 1];
+        if (!titleInput || !messageInput || !targetSelect) return false;
+        const setVal = (el, v) => {
+          const proto = el instanceof doc.defaultView.HTMLTextAreaElement
+            ? doc.defaultView.HTMLTextAreaElement.prototype
+            : doc.defaultView.HTMLInputElement.prototype;
+          const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+          desc.set.call(el, v);
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        setVal(titleInput, ${JSON.stringify(otherBroadcast)});
+        setVal(messageInput, 'Move vehicles to the east lot.');
+        const opt = Array.from(targetSelect.options).find((o) => o.value && o.value !== ${JSON.stringify(expectedShelterId)});
+        if (!opt) return false;
+        const sDesc = Object.getOwnPropertyDescriptor(doc.defaultView.HTMLSelectElement.prototype, 'value');
+        sDesc.set.call(targetSelect, opt.value);
+        targetSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        return opt.value;
+      })()`)
+      assert(sentOther, 'could not populate shelter-targeted broadcast form')
+      await pageA.clickText('Send info broadcast', { frame: DASH })
+      await waitFrame(pageA, DASH, otherBroadcast)
+      await pageA.clickText('Resident view')
+      await waitFrame(pageA, RES, broadcastTitle)
+      await pageA.clickText('Updates', { frame: RES })
+      await waitFrame(pageA, RES, broadcastTitle)
+      assert(!(await pageA.frameText(RES)).includes(otherBroadcast), 'shelter-targeted broadcast leaked to unrelated resident')
+      await pageA.clickText('Plan', { frame: RES })
+      return `broadcast targeted to ${sentOther} excluded from ${DEMO_RESIDENT_ID} (${expectedShelterId})`
+    })
+
+    await check('resident help message reaches operator Family reports and plan-affecting edits stay disabled', async () => {
+      const helpMessage = 'Need water at home'
+      await pageA.clickText('Messages', { frame: RES })
+      await waitFrame(pageA, RES, 'Messages go to the coordination team')
+      const typed = await pageA.evaluate(`(() => {
+        const doc = document.querySelector(${JSON.stringify(RES)})?.contentDocument;
+        const ta = doc?.querySelector('textarea[aria-label="Message the coordination desk"], textarea');
+        if (!ta) return false;
+        const desc = Object.getOwnPropertyDescriptor(doc.defaultView.HTMLTextAreaElement.prototype, 'value');
+        desc.set.call(ta, ${JSON.stringify(helpMessage)});
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        const send = doc.querySelector('[aria-label="Send message"]');
+        if (!send) return false;
+        send.click();
+        return true;
+      })()`)
+      assert(typed, 'could not send message in resident composer')
+      await waitFrame(pageA, RES, helpMessage)
+      await waitFrame(pageA, RES, 'Sent')
+
+      await pageA.clickText('Operator dashboard')
+      await pageA.clickText('Family reports', { frame: DASH })
+      await waitFrame(pageA, DASH, helpMessage)
+
+      await pageA.clickText('Families', { frame: DASH })
+      await waitFrame(pageA, DASH, 'family_0001')
+      const recomputeDisabled = await pageA.evaluate(`(() => {
+        const doc = document.querySelector(${JSON.stringify(DASH)})?.contentDocument;
+        const btn = Array.from(doc?.querySelectorAll('button') || []).find((el) => el.innerText.includes('Recompute all plans'));
+        return !!btn?.disabled;
+      })()`)
+      assert(recomputeDisabled, 'Recompute all plans should be disabled in demo mode')
+      await pageA.clickText('Resident view')
+      await pageA.clickText('Plan', { frame: RES })
+      return 'resident help message synced to operator Family reports; Recompute all plans disabled'
+    })
+
+    await check('reload preserves the active order in both views', async () => {
+      await pageA.reload()
+      await waitFrame(pageA, RES, broadcastTitle)
+      await waitFrame(pageA, RES, expectedShelter)
+      await pageA.clickText('Operator dashboard')
+      await waitFrame(pageA, DASH, 'Evacuation active')
+      await pageA.clickText('Resident view')
+      await waitFrame(pageA, RES, broadcastTitle)
+      const overlay = await pageA.evaluate('JSON.parse(localStorage.getItem("haven.demo.scenario.v1") || "null")')
+      assert(overlay?.hurricane?.phase === 'active', 'active state did not survive reload')
+      return 'resident and operator frames still active after reload and view switching'
+    })
+
+    log('\n== Browser B: independent browser profile ==')
+    pageB = await launchBrowser()
+    state.pageB = pageB
+    await check('a second browser profile sees the untouched baseline', async () => {
+      await pageB.goto(`${origin}/demo/operator`)
+      await waitFrame(pageB, DASH, 'All clear')
+      const dash = await pageB.frameText(DASH)
+      assert(!dash.includes('Evacuation active'), "second browser inherited the first browser's active order")
+      await pageB.goto(`${origin}/demo/resident`)
+      await waitFrame(pageB, RES, 'Your assigned shelter')
+      const resident = await pageB.frameText(RES)
+      assert(!resident.includes(broadcastTitle), "second browser inherited the first browser's broadcast")
+      assert(!resident.includes('OFFICIAL INSTRUCTION'), 'second browser inherited an official instruction')
+      assert(resident.includes(expectedShelter), 'baseline resident plan is missing its shelter')
+      const overlay = await pageB.evaluate('JSON.parse(localStorage.getItem("haven.demo.scenario.v1") || "null")')
+      assert(!overlay?.hurricane || overlay.hurricane.phase === 'peace', 'second browser overlay is not at peace')
+      await pageB.screenshot(join(ARTIFACTS, '05-second-browser-baseline.png'))
+      return 'peace, no broadcast, baseline shelter, no active overlay'
+    })
+
+    await check('direct links and legacy redirects resolve on the single origin', async () => {
+      await pageB.goto(`${origin}/dashboard/evacuation-preview`)
+      await pageB.waitFor('document.body.innerText.includes("Nearest shelter vs Haven")', {
+        label: 'direct /dashboard/evacuation-preview',
+        timeoutMs: 90_000,
+      })
+      await pageB.goto(`${origin}/families/${DEMO_RESIDENT_ID}`)
+      await pageB.waitFor(`location.pathname === "/dashboard/families/${DEMO_RESIDENT_ID}"`, {
+        label: 'legacy family redirect',
+      })
+      await pageB.waitFor(`document.body.innerText.includes("Family ${DEMO_RESIDENT_ID}")`, {
+        label: 'redirected family detail',
+      })
+      const editDisabled = await pageB.evaluate(`(() => {
+        const btn = Array.from(document.querySelectorAll('button')).find((el) => el.innerText.includes('Edit profile'));
+        return !!btn?.disabled;
+      })()`)
+      assert(editDisabled, 'Edit profile should be disabled in demo mode')
+      await pageB.goto(`${origin}/resident`)
+      await pageB.waitFor('location.pathname === "/resident/" && document.body.innerText.includes("Your assigned shelter")', {
+        label: 'direct /resident redirect',
+      })
+      await pageB.goto(`${origin}/resident/check`)
+      await pageB.waitFor('document.body.innerText.includes("Your assigned shelter")', {
+        label: 'direct /resident/check catch-all',
+      })
+      return '/dashboard/evacuation-preview, legacy /families/:id redirect, /resident -> /resident/, /resident/check'
+    })
+
+    await check('reset restores both frames and keeps the baseline intact', async () => {
+      await pageA.clickText('Resident view')
+      await waitFrame(pageA, RES, broadcastTitle)
+      await pageA.clickText('Reset demo')
+      await pageA.waitFor('document.body.innerText.includes("Restart the demo?")', { label: 'reset confirmation' })
+      await pageA.clickText('Restart demo')
+      await waitFrameMissing(pageA, RES, broadcastTitle)
+      await waitFrameMissing(pageA, RES, 'OFFICIAL INSTRUCTION')
+      await waitFrame(pageA, RES, expectedShelter)
+      await waitFrame(pageA, DASH, 'All clear')
+      await waitFrameMissing(pageA, DASH, 'Evacuation active')
+      const overlay = await pageA.evaluate('JSON.parse(localStorage.getItem("haven.demo.scenario.v1") || "null")')
+      assert(!overlay?.hurricane || overlay.hurricane.phase === 'peace', 'reset overlay is not at peace')
+      await pageA.screenshot(join(ARTIFACTS, '06-reset.png'))
+      return 'both views back to peace, assigned shelter retained, no broadcast'
+    })
+
+    await check('shared seeded baseline is unchanged after the walkthrough', async () => {
+      const after = await readBaseline(origin)
+      assert(after.fingerprint === baseline.fingerprint, 'the seeded database changed during the browser walkthrough')
+      assert(after.householdCount === baseline.householdCount, 'household count changed')
+      assert(after.stable.hurricane.phase === 'peace', 'seeded hurricane status was mutated')
+      await pageB.goto(`${origin}/demo/operator`)
+      await waitFrame(pageB, DASH, 'All clear')
+      assert(!(await pageB.frameText(DASH)).includes('Evacuation active'), 'second browser was affected by the first browser reset')
+      return `baseline fingerprint ${baseline.fingerprint.slice(0, 16)}… unchanged across reload and reset`
+    })
+
+    log('\n== Network evidence ==')
+    await check('walkthrough read the public demo API and never used a seed JSON fallback', async () => {
+      const resources = await pageA.evaluate(`(() => {
+        const paths = [];
+        for (const frame of document.querySelectorAll('iframe')) {
+          try {
+            for (const entry of frame.contentWindow.performance.getEntriesByType('resource')) paths.push(new URL(entry.name).pathname);
+          } catch {}
+        }
+        return Array.from(new Set(paths));
+      })()`)
+      const apiPaths = server.requests.map((entry) => entry.path)
+      for (const expected of [
+        '/api/demo/disasters',
+        `/api/demo/families/${DEMO_RESIDENT_ID}`,
+        `/api/demo/families/${DEMO_RESIDENT_ID}/plan`,
+        `/api/demo/disasters/${baseline.disaster.id}/families`,
+      ]) {
+        assert(apiPaths.some((path) => path === expected || path.startsWith(expected)), `no ${expected} request reached the origin`)
+      }
+      assert(resources.some((path) => path.startsWith('/api/demo/')), 'the browser did not use the public demo routes')
+      assert(!resources.some((path) => /^\/demo\/.*\.json$/.test(path)), `seed JSON was requested: ${resources.filter((path) => path.endsWith('.json')).join(',')}`)
+      assert(!apiPaths.some((path) => /^\/demo\/.*\.json$/.test(path)), 'the origin served a seed JSON fallback')
+      assert(!apiPaths.some((path) => path === '/demo/v1/seed.json'), 'legacy v1 seed path was requested')
+      assert(!apiPaths.some((path) => path === '/demo/seed.v1.json'), 'flat seed fallback was requested')
+      return `${apiPaths.filter((path) => path.startsWith('/api/')).length} API request(s), public demo routes used, 0 seed JSON requests`
+    })
+
+    await check('clean browser needed no login and the walkthrough wrote nothing to the shared API', async () => {
+      const apiRequests = server.requests.filter((entry) => entry.path.startsWith('/api/'))
+      const methods = Array.from(new Set(apiRequests.map((entry) => entry.method))).sort()
+      assert(methods.length === 1 && methods[0] === 'GET', `non-read API methods reached the server: ${methods.join(',')}`)
+      assert(apiRequests.every((entry) => entry.path.startsWith('/api/demo/')), 'a browser read escaped the isolated demo routes')
+      assert(!apiRequests.some((entry) => entry.path === '/api/auth/login'), 'the browser called the login endpoint')
+      assert(!apiRequests.some((entry) => entry.path.includes('/hurricane/initiate')), 'the browser called the shared initiate endpoint')
+      assert(!apiRequests.some((entry) => entry.path === '/api/families' || entry.path.startsWith('/api/families/')), 'the browser called the protected family routes')
+      assert(apiRequests.every((entry) => entry.status === 200), 'an API request failed')
+      return `${apiRequests.length} GET-only /api/demo requests; no login, initiate, or family write`
+    })
+
+    await check('both final builds and their assets were served from the single origin', async () => {
+      const requested = new Set(server.requests.map((entry) => entry.path))
+      for (const path of ['/dashboard/', '/resident/']) {
+        assert(requested.has(path), `no request for ${path} reached the origin`)
+      }
+      const residentAssets = server.requests.filter((entry) => entry.path.startsWith('/resident/_expo/static/'))
+      assert(residentAssets.length > 0, 'resident bundle was not served under /resident/_expo/')
+      assert(residentAssets.every((entry) => entry.status === 200), 'a resident asset failed to load')
+      const dashboardAssets = server.requests.filter((entry) => entry.path.startsWith('/assets/'))
+      assert(dashboardAssets.length > 0, 'dashboard bundle was not served from /assets/')
+      assert(dashboardAssets.every((entry) => entry.status === 200), 'a dashboard asset failed to load')
+      return `${dashboardAssets.length} dashboard assets, ${residentAssets.length} resident assets, 0 failures`
+    })
+
+    await check('no uncaught runtime exceptions in the walkthrough browsers', async () => {
+      assert(pageA.exceptions.length === 0, `browser A exceptions: ${pageA.exceptions.join(' | ')}`)
+      assert(pageB.exceptions.length === 0, `browser B exceptions: ${pageB.exceptions.join(' | ')}`)
+      return `0 exceptions, ${pageA.consoleErrors.length + pageB.consoleErrors.length} console error(s)`
+    })
+
+    state.stage = 'report'
+    const report = {
+      ...reportEnvelope(state, 'passed'),
+      finished_at: new Date().toISOString(),
+      baseline: {
+        disaster_id: baseline.disaster.id,
+        resident_family_id: DEMO_RESIDENT_ID,
+        resident_shelter_id: expectedShelterId,
+        resident_shelter_name: expectedShelter,
+        households: baseline.householdCount,
+        nearest_unmet_households: naiveUnmet,
+        haven_unmet_households: personalizedUnmet,
+        fingerprint: baseline.fingerprint,
+      },
+      builds: { frontend: frontendDist, resident: residentDist, origin_root: WWW },
     }
+    writeReport(report)
+    log(`\nAll ${checks.length} checks passed. Report: ${REPORT}`)
+    log(`Screenshots: ${ARTIFACTS}`)
   } catch (error) {
     const report = failureReport(state, error)
     try {
