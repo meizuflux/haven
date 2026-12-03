@@ -31,8 +31,6 @@ const REPORT = join(RUNTIME, 'report.json')
 const ARTIFACTS = join(RUNTIME, 'artifacts')
 
 const DEMO_RESIDENT_ID = 'family_0062'
-const DEMO_EMAIL = 'gov@gov.com'
-const DEMO_PASSWORD = 'gov'
 const DASH = 'iframe[title="Haven operator dashboard"]'
 const RES = 'iframe[title="Haven resident app at phone width"]'
 
@@ -164,38 +162,32 @@ async function api(origin, path, token, init = {}) {
 }
 
 async function readBaseline(origin) {
-  const login = await api(origin, '/api/auth/login', null, {
-    method: 'POST',
-    body: JSON.stringify({ email: DEMO_EMAIL, password: DEMO_PASSWORD }),
-  })
-  assert(login.status === 200 && login.body?.access_token, `demo operator login failed: ${login.status} ${JSON.stringify(login.body)}`)
-  const token = login.body.access_token
-
-  const disasters = await api(origin, '/api/disasters', token)
+  // The anonymous demo reads only the public demo routes; no credential or session is involved.
+  const disasters = await api(origin, '/api/disasters')
   const disasterList = disasters.body?.disasters
   assert(disasters.status === 200 && Array.isArray(disasterList), `disasters endpoint did not return a list: ${disasters.status} ${JSON.stringify(disasters.body)}`)
   const disaster = disasterList.find((item) => item.status === 'active') ?? disasterList[0]
   assert(disaster, 'seeded disaster is missing')
 
-  const family = await api(origin, `/api/families/${DEMO_RESIDENT_ID}`, token)
-  assert(family.status === 200, `resident ${DEMO_RESIDENT_ID} did not load: ${family.status}`)
+  const family = await api(origin, `/api/demo/families/${DEMO_RESIDENT_ID}`)
+  assert(family.status === 200, `resident ${DEMO_RESIDENT_ID} did not load: ${family.status} ${JSON.stringify(family.body)}`)
 
-  const plan = await api(origin, `/api/families/${DEMO_RESIDENT_ID}/plan`, token)
+  const plan = await api(origin, `/api/demo/families/${DEMO_RESIDENT_ID}/plan`)
   assert(plan.status === 200 && plan.body?.shelter, `resident plan did not load: ${plan.status} ${JSON.stringify(plan.body)}`)
 
-  const hurricane = await api(origin, `/api/disasters/${disaster.id}/hurricane`, token)
+  const hurricane = await api(origin, `/api/disasters/${disaster.id}/hurricane`)
   assert(hurricane.status === 200 && hurricane.body?.phase === 'peace', 'seeded disaster is not at peace')
 
-  const updates = await api(origin, `/api/disasters/${disaster.id}/updates`, token)
+  const updates = await api(origin, `/api/disasters/${disaster.id}/updates`)
   assert(updates.status === 200, `updates endpoint failed: ${updates.status}`)
 
-  const reports = await api(origin, `/api/disasters/${disaster.id}/reports`, token)
+  const reports = await api(origin, `/api/demo/disasters/${disaster.id}/reports`)
   assert(reports.status === 200, `reports endpoint failed: ${reports.status}`)
 
-  const preview = await api(origin, `/api/disasters/${disaster.id}/evacuation/preview`, token)
+  const preview = await api(origin, `/api/demo/disasters/${disaster.id}/evacuation/preview`)
   assert(preview.status === 200, `evacuation preview failed: ${preview.status} ${JSON.stringify(preview.body)}`)
 
-  const families = await api(origin, `/api/families?disaster_id=${encodeURIComponent(disaster.id)}&limit=1&offset=0`, token)
+  const families = await api(origin, `/api/demo/disasters/${disaster.id}/families?limit=1&offset=0`)
   assert(families.status === 200 && typeof families.body?.total === 'number', 'family count is missing')
 
   const stable = {
@@ -207,7 +199,6 @@ async function readBaseline(origin) {
     family_total: families.body.total,
   }
   return {
-    token,
     disaster,
     family: family.body,
     plan: plan.body,
@@ -298,11 +289,24 @@ async function main() {
       return `${response.status} ${JSON.stringify(body)}`
     })
     await check('seeded API reachable through the origin', async () => {
-      const response = await api(origin, '/api/disasters', baseline.token)
+      const response = await api(origin, '/api/disasters')
       const ids = Array.isArray(response.body?.disasters) ? response.body.disasters.map((item) => item.id) : []
       assert(response.status === 200, `unexpected disasters response ${response.status}`)
       assert(ids.includes(baseline.disaster.id), `seeded disaster ${baseline.disaster.id} missing from ${JSON.stringify(ids)}`)
       return `${response.status} ${ids.join(',')}`
+    })
+    await check('public demo reads are scoped and protected routes stay closed', async () => {
+      const demo = await api(origin, `/api/demo/disasters/${baseline.disaster.id}/families?limit=1`)
+      assert(demo.status === 200 && demo.body?.total === baseline.householdCount, 'demo family list is not scoped to the seeded disaster')
+      // Probe the backend directly so the intentionally unauthorized calls do not pollute the
+      // browser/origin request log used as network evidence below.
+      const other = await api(backend.origin, '/api/demo/disasters/another-disaster/families')
+      assert(other.status === 404, `non-demo disaster leaked through the demo route: ${other.status}`)
+      const protectedFamily = await api(backend.origin, `/api/families/${DEMO_RESIDENT_ID}`)
+      assert(protectedFamily.status === 401, `protected family route is open without a token: ${protectedFamily.status}`)
+      const protectedPreview = await api(backend.origin, `/api/disasters/${baseline.disaster.id}/evacuation/preview`)
+      assert(protectedPreview.status === 401, `operator preview is open without a token: ${protectedPreview.status}`)
+      return 'demo 200, other disaster 404, protected family/preview 401'
     })
 
     pageA = await launchBrowser()
@@ -325,8 +329,14 @@ async function main() {
       await pageA.goto(`${origin}/demo/operator`)
       await waitFrame(pageA, DASH, 'All clear')
       await waitFrame(pageA, DASH, 'Initiate hurricane')
-      assert((await pageA.frameText(DASH)).includes(baseline.disaster.name), 'dashboard does not show the seeded disaster')
-      return 'peace dashboard at /dashboard/ in the operator frame'
+      const text = await pageA.frameText(DASH)
+      assert(text.includes(baseline.disaster.name), 'dashboard does not show the seeded disaster')
+      assert(!/sign in/i.test(text), 'operator dashboard still asks for a sign-in')
+      const passwordInputs = await pageA.evaluate(
+        `document.querySelector(${JSON.stringify(DASH)})?.contentDocument?.querySelectorAll('input[type="password"]').length ?? 0`,
+      )
+      assert(passwordInputs === 0, 'operator dashboard rendered a password field')
+      return 'peace dashboard at /dashboard/ with no sign-in gate'
     })
 
     await check('evacuation comparison shows measured nearest-vs-personalized totals', async () => {
@@ -362,6 +372,8 @@ async function main() {
       const text = await pageA.frameText(RES)
       assert(text.includes('OFFICIAL INSTRUCTION · MANDATORY'), 'resident does not show a mandatory official instruction')
       assert(text.includes('Recommended for you'), 'resident does not show the recommendation card')
+      assert(!text.includes('Set up your household'), 'resident still asks for onboarding')
+      assert(!/sign in/i.test(text), 'resident still asks for a sign-in')
       assert(text.indexOf(broadcastTitle) < text.indexOf(expectedShelter), 'broadcast is not above the assigned shelter')
       const overlay = await pageA.evaluate('JSON.parse(localStorage.getItem("haven.demo.scenario.v1") || "null")')
       assert(overlay?.hurricane?.phase === 'active', 'browser overlay did not record the active hurricane')
@@ -431,7 +443,7 @@ async function main() {
     })
 
     log('\n== Network evidence ==')
-    await check('walkthrough read the same-origin API and never used a seed JSON fallback', async () => {
+    await check('walkthrough read the public demo API and never used a seed JSON fallback', async () => {
       const resources = await pageA.evaluate(`(() => {
         const paths = [];
         for (const frame of document.querySelectorAll('iframe')) {
@@ -442,16 +454,31 @@ async function main() {
         return Array.from(new Set(paths));
       })()`)
       const apiPaths = server.requests.map((entry) => entry.path)
-      for (const expected of ['/api/auth/login', '/api/disasters', `/api/families/${DEMO_RESIDENT_ID}`, `/api/families/${DEMO_RESIDENT_ID}/plan`]) {
+      for (const expected of [
+        '/api/disasters',
+        `/api/demo/families/${DEMO_RESIDENT_ID}`,
+        `/api/demo/families/${DEMO_RESIDENT_ID}/plan`,
+        `/api/demo/disasters/${baseline.disaster.id}/families`,
+      ]) {
         assert(apiPaths.some((path) => path === expected || path.startsWith(expected)), `no ${expected} request reached the origin`)
       }
+      assert(resources.some((path) => path.startsWith('/api/demo/')), 'the browser did not use the public demo routes')
       assert(!resources.some((path) => /^\/demo\/.*\.json$/.test(path)), `seed JSON was requested: ${resources.filter((path) => path.endsWith('.json')).join(',')}`)
       assert(!apiPaths.some((path) => /^\/demo\/.*\.json$/.test(path)), 'the origin served a seed JSON fallback')
       assert(!apiPaths.some((path) => path === '/demo/v1/seed.json'), 'legacy v1 seed path was requested')
       assert(!apiPaths.some((path) => path === '/demo/seed.v1.json'), 'flat seed fallback was requested')
-      const logins = server.requests.filter((entry) => entry.path === '/api/auth/login')
-      assert(logins.length > 0 && logins.every((entry) => entry.status === 200), 'demo sign-in did not reach the API')
-      return `${logins.length} API sign-in(s), ${apiPaths.filter((path) => path.startsWith('/api/')).length} API request(s), 0 seed JSON requests`
+      return `${apiPaths.filter((path) => path.startsWith('/api/')).length} API request(s), public demo routes used, 0 seed JSON requests`
+    })
+
+    await check('clean browser needed no login and the walkthrough wrote nothing to the shared API', async () => {
+      const apiRequests = server.requests.filter((entry) => entry.path.startsWith('/api/'))
+      const methods = Array.from(new Set(apiRequests.map((entry) => entry.method))).sort()
+      assert(methods.length === 1 && methods[0] === 'GET', `non-read API methods reached the server: ${methods.join(',')}`)
+      assert(!apiRequests.some((entry) => entry.path === '/api/auth/login'), 'the browser called the login endpoint')
+      assert(!apiRequests.some((entry) => entry.path.includes('/hurricane/initiate')), 'the browser called the shared initiate endpoint')
+      assert(!apiRequests.some((entry) => entry.path === '/api/families' || entry.path.startsWith('/api/families/')), 'the browser called the protected family routes')
+      assert(apiRequests.every((entry) => entry.status === 200), 'an API request failed')
+      return `${apiRequests.length} GET-only API requests; no login, initiate, or family write`
     })
 
     await check('both final builds and their assets were served from the single origin', async () => {
