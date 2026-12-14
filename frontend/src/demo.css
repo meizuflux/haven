@@ -51,8 +51,16 @@
 .lp-nav { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; }
 .lp-nav > a { display: inline-flex; align-items: center; gap: 7px; padding: 8px 11px; border-radius: 8px; color: var(--lp-muted) !important; text-decoration: none; }
 .lp-nav > a:hover { color: var(--lp-ink) !important; background: rgb(18 42 60 / 5%); }
+.lp-source {
+  display: inline-flex; align-items: center; min-height: 44px;
+  color: var(--lp-ink); font-size: 14px; font-weight: 600;
+  text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 4px;
+}
+.lp-source:hover { color: var(--lp-teal-dark); }
 
 .lp main { width: min(1280px, 100%); margin: 0 auto; }
+.lp main:focus { outline: none; }
+.lp main:focus-visible { outline: none; }
 .lp-hero {
   display: grid; grid-template-columns: minmax(0, 1.02fr) minmax(460px, 0.98fr);
   gap: clamp(36px, 5vw, 78px); align-items: center;

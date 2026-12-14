@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
-  ArrowRight, Check, CloudLightning, Code2, MapPinned, Route, Scale, ShieldCheck, Users,
+  ArrowRight, Check, CloudLightning, MapPinned, Route, Scale, ShieldCheck, Users,
 } from 'lucide-react'
 import type { EvacuationPreview } from '../api/types'
 import { formatDelta, formatKm, loadSeededPreview, summarizePreview, travelTradeoff } from '../lib/landing'
@@ -51,14 +51,10 @@ export default function Landing() {
           <img src="/haven-mark.svg" alt="" width="34" height="34" />
           <span><b>Haven</b><em>Evacuation planning</em></span>
         </Link>
-        <nav className="lp-nav" aria-label="Main">
-          <a href={REPO} target="_blank" rel="noreferrer" aria-label="Project on GitHub">
-            <Code2 size={16} aria-hidden="true" /><span>Project</span>
-          </a>
-        </nav>
+        <a className="lp-source" href={REPO} target="_blank" rel="noreferrer">Source on GitHub</a>
       </header>
 
-      <main id="main">
+      <main id="main" tabIndex={-1}>
         <section className="lp-hero" aria-labelledby="lp-title">
           <div className="lp-copy">
             <p className="lp-eyebrow"><span aria-hidden="true" /> Hurricane evacuation planning</p>
@@ -198,7 +194,6 @@ export default function Landing() {
           <span>Disaster response coordination for government operations teams.</span>
         </div>
         <div className="lp-footer-links">
-          <a href={REPO} target="_blank" rel="noreferrer">Source on GitHub <ArrowRight size={13} aria-hidden="true" /></a>
           <p>A demonstration, not emergency dispatch. In immediate danger, call 911.</p>
         </div>
       </footer>
