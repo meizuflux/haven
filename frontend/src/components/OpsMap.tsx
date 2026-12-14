@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, type Dispatch, type ReactNode, type SetStateAction } from 'react'
+import { useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react'
 import { Link } from 'react-router-dom'
 import L from 'leaflet'
 import { CircleMarker, MapContainer, Marker, Polyline, Popup, TileLayer, Tooltip, ZoomControl, useMap, useMapEvents } from 'react-leaflet'
 import 'leaflet/dist/leaflet.css'
+import './operator.css'
 import type { Family, Location, MapLayers, Report, Shelter } from '../api/types'
 import { DEFAULT_CENTER, REPORT_TYPES, RESOURCE_KEYS } from '../lib/constants'
 import { cap, timeAgo } from '../lib/format'
@@ -102,6 +103,7 @@ export default function OpsMap({
   picking = false, draftLocation, onPick, popups = true, home, line, zoomControl = true,
   extraPoints, children,
 }: OpsMapProps) {
+  const [tilesFailed, setTilesFailed] = useState(false)
   const points = useMemo(() => {
     const pts: [number, number][] = [
       ...shelters.map((s): [number, number] => [s.location.latitude, s.location.longitude]),
@@ -115,7 +117,16 @@ export default function OpsMap({
   return (
     <div className={`hx-map ${picking ? 'is-picking' : ''}`}>
       <MapContainer center={DEFAULT_CENTER} zoom={12} preferCanvas scrollWheelZoom zoomControl={false}>
-        <TileLayer url={TILES} attribution={ATTRIBUTION} className="hx-tiles" maxZoom={19} />
+        <TileLayer
+          url={TILES}
+          attribution={ATTRIBUTION}
+          className="hx-tiles"
+          maxZoom={19}
+          eventHandlers={{
+            tileerror: () => setTilesFailed(true),
+            tileload: () => setTilesFailed((failed) => (failed ? false : failed)),
+          }}
+        />
         {zoomControl && <ZoomControl position="bottomright" />}
         <AutoResize />
         <FitToData points={points} fitKey={fitKey} />
@@ -177,6 +188,11 @@ export default function OpsMap({
         {picking && draftLocation && <Marker position={[draftLocation.latitude, draftLocation.longitude]} icon={draftIcon} />}
         {children}
       </MapContainer>
+      {tilesFailed && (
+        <div className="hx-map-tilewarn" role="status">
+          Basemap tiles are unavailable. Households, shelters and reports are still plotted.
+        </div>
+      )}
     </div>
   )
 }

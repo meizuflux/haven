@@ -3,7 +3,6 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { Plus, Search } from 'lucide-react'
 import type { MapLayers, Shelter, ShelterInput } from '../api/types'
 import { useData } from '../data'
-import { isDemoMode } from '../demo/mode'
 import { RESOURCE_KEYS, emptyShelter } from '../lib/constants'
 import { cap, timeAgo } from '../lib/format'
 import { LEVEL_TEXT, capabilityTags, occupancy, shelterLevel } from '../lib/ops'
@@ -131,13 +130,11 @@ export default function MapPage() {
                 <button
                   className="btn btn-primary btn-sm"
                   onClick={() => openForm(null)}
-                  disabled={isDemoMode || !d.disasterId}
-                  title={isDemoMode ? 'Adding shelters is disabled in the public demo.' : undefined}
+                  disabled={!d.disasterId}
                 >
                   <Plus size={14} /> Add shelter
                 </button>
               </div>
-              {isDemoMode && <p className="small muted">Shelter edits are disabled in the public demo because assignments and previews are precomputed on the server.</p>}
               <label className="hx-search"><Search size={15} /><input type="search" placeholder="Search by name or address" value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Search shelters" /></label>
               <div className="chips" role="group" aria-label="Filter shelters">
                 {FILTER_KEYS.map((k) => <button key={k} className="chip" aria-pressed={active.includes(k)} onClick={() => toggle(k)}>{FILTERS[k].label}</button>)}
@@ -166,8 +163,6 @@ export default function MapPage() {
                         <Link className="btn btn-ghost btn-sm" to={`/comms/broadcasts?to=${encodeURIComponent(s.id)}`}>Message</Link>
                         <button
                           className="btn btn-sm"
-                          disabled={isDemoMode}
-                          title={isDemoMode ? 'Editing shelters is disabled in the public demo.' : undefined}
                           onClick={() => openForm(s)}
                         >
                           Edit

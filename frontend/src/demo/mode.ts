@@ -2,6 +2,6 @@ const env = (import.meta as ImportMeta & { env?: Record<string, string | undefin
 
 /**
  * Live authenticated mode is the default. Only explicit web builds with VITE_DEMO_MODE=1 mount the
- * public landing, shell, and browser-overlay demo client.
+ * public landing, shell, and server-backed demo client.
  */
 export const isDemoMode = env?.VITE_DEMO_MODE === '1'

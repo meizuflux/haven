@@ -35,7 +35,7 @@ npm run dev
 
 Open http://localhost:5173 and sign in with an operator account (such as `gov@gov.com` / `gov` after `just demo-data`). Vite proxies `/api` to `http://127.0.0.1:8000` by default.
 
-To run the anonymous public demo landing and single-tab shell locally, seed the isolated demo database and set `VITE_DEMO_MODE=1`:
+To run the anonymous public demo and the operator/resident shell locally, seed the isolated demo database and set `VITE_DEMO_MODE=1`:
 
 ```sh
 cd ../backend && just demo-seed && just demo-dev
@@ -46,7 +46,17 @@ cd frontend
 VITE_DEMO_MODE=1 npm run dev
 ```
 
-In demo mode, reads use the public `/api/demo/...` views over the isolated `demo.sqlite3` fixture, visitor edits live in this browser profile under `haven.demo.scenario.v1`, and plan-affecting edits are disabled so precomputed assignments stay consistent. The landing page lives at `/`, the dashboard at `/dashboard`, and the single-tab shell at `/demo/operator`.
+In demo mode, reads and writes go through a per-browser server session. The first request creates a temporary SQLite copy of the isolated `demo.sqlite3` fixture and sets an opaque HttpOnly cookie; the operator frame uses `/api/demo/operator/...` and the resident frame uses `/api/demo/resident/...`. Plan-affecting edits are disabled so precomputed assignments stay consistent. Refresh and same-profile tabs resume that copy, and **Reset demo** replaces only that copy through `/api/demo/session/reset`; the seeded file and other browser profiles stay untouched. Browser storage keeps local UI preferences only, not the scenario.
+
+The landing page lives at `/` with one **Try Haven** action that opens the operator shell at `/demo/operator`; switch to **Resident view** in the shell for `/demo/resident`. The dashboard is mounted at `/dashboard/*` and the resident web build at `/resident/*`.
+
+To run the complete demo (landing, dashboard, resident export, and isolated seed) on one origin without separate dev servers, use the local launcher from the repository root:
+
+```sh
+node scripts/demo-smoke/run.mjs --serve
+```
+
+It rebuilds both web bundles, prints the local URL, and stops the origin server and backend on Ctrl-C. The browser walkthrough runs with `node scripts/demo-smoke/run.mjs`.
 
 Run `npm run typecheck` to type-check, `npm test` for the browser-store tests,
 or `npm run build` to type-check and build the dashboard (`VITE_DEMO_MODE=1 npm run build` for the demo build).
