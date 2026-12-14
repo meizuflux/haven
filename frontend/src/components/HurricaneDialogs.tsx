@@ -1,9 +1,9 @@
-import { useState, type FormEvent } from 'react'
+import { useRef, useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useData } from '../data'
 import type { HurricanePhaseState } from '../lib/hurricane'
 import { errorMessage } from '../lib/ops'
-import { Modal } from './ui'
+import { Modal, statusFocusTarget } from './ui'
 
 // null while the first status request is in flight; 'unavailable' when the
 // latest request failed or finished without a usable status. Only a status
@@ -24,6 +24,7 @@ export function InitiateHurricaneDialog({ onClose }: { onClose: () => void }) {
   const [category, setCategory] = useState(4)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const succeeded = useRef(false)
 
   async function submit(e: FormEvent) {
     e.preventDefault()
@@ -34,6 +35,7 @@ export function InitiateHurricaneDialog({ onClose }: { onClose: () => void }) {
     setError(null)
     try {
       await d.mutate((api, id) => api.initiateHurricane(id, { name: trimmed, category }))
+      succeeded.current = true
       onClose()
       // Show the plan that was actually published, not the nearest-shelter
       // preview the operator may have been looking at before the order.
@@ -45,7 +47,7 @@ export function InitiateHurricaneDialog({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <Modal title="Issue evacuation order" onClose={() => !pending && onClose()}>
+    <Modal title="Issue evacuation order" onClose={() => !pending && onClose()} returnFocus={() => succeeded.current ? statusFocusTarget() : null}>
       <form className="hx-form" onSubmit={submit}>
         <div className="hx-row">
           <label className="hx-field">
@@ -83,6 +85,7 @@ export function ResetHurricaneDialog({ onClose }: { onClose: () => void }) {
   const canReset = phase === 'active'
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const succeeded = useRef(false)
 
   async function confirm() {
     if (!canReset) return setError(phase === 'unavailable' ? STATUS_UNAVAILABLE : 'No evacuation order is active.')
@@ -90,6 +93,7 @@ export function ResetHurricaneDialog({ onClose }: { onClose: () => void }) {
     setError(null)
     try {
       await d.mutate((api, id) => api.resetHurricane(id))
+      succeeded.current = true
       onClose()
     } catch (err) {
       setError(errorMessage(err))
@@ -98,7 +102,7 @@ export function ResetHurricaneDialog({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <Modal title="End evacuation" onClose={() => !pending && onClose()}>
+    <Modal title="End evacuation" onClose={() => !pending && onClose()} returnFocus={() => succeeded.current ? statusFocusTarget() : null}>
       <div className="hx-form">
         <p>
           This ends the evacuation, withdraws the evacuation broadcast and returns both views to the pre-order

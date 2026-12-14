@@ -38,25 +38,27 @@ export default function FamilyReports() {
 
   return (
     <div className="hx-page">
-      <Head title="Family reports" sub="What families have sent from the Haven app, newest first. Acknowledge receipt, then resolve when handled.">
-        {focusedId ? (
-          <Link className="btn" to="/comms/reports">Show all reports</Link>
-        ) : (
-          <>
-            <Seg<StatusFilter> label="Filter by status" value={status} onChange={setStatus} options={[
-              ['open', 'Open', '', open.length],
-              ['resolved', 'Resolved', '', reports.length - open.length],
-              ['all', 'All', '', reports.length],
-            ]} />
-            <select style={{ width: 'auto' }} value={type} onChange={(e) => setType(e.target.value as TypeFilter)} aria-label="Filter by report type">
-              <option value="all">All types</option>
-              {(Object.entries(REPORT_TYPES) as [ReportType, string][]).map(([k, label]) => (
-                <option key={k} value={k}>{label} ({byStatus.filter((r) => r.type === k).length})</option>
-              ))}
-            </select>
-          </>
-        )}
-      </Head>
+      <div id="hx-reports-heading" tabIndex={-1}>
+        <Head title="Family reports" sub="What families have sent from the Haven app, newest first. Acknowledge receipt, then resolve when handled.">
+          {focusedId ? (
+            <Link className="btn" to="/comms/reports">Show all reports</Link>
+          ) : (
+            <>
+              <Seg<StatusFilter> label="Filter by status" value={status} onChange={setStatus} options={[
+                ['open', 'Open', '', open.length],
+                ['resolved', 'Resolved', '', reports.length - open.length],
+                ['all', 'All', '', reports.length],
+              ]} />
+              <select style={{ width: 'auto' }} value={type} onChange={(e) => setType(e.target.value as TypeFilter)} aria-label="Filter by report type">
+                <option value="all">All types</option>
+                {(Object.entries(REPORT_TYPES) as [ReportType, string][]).map(([k, label]) => (
+                  <option key={k} value={k}>{label} ({byStatus.filter((r) => r.type === k).length})</option>
+                ))}
+              </select>
+            </>
+          )}
+        </Head>
+      </div>
       {focusedId && focused && (
         <div className="hx-focus-note" role="status">
           <span>Showing the report from family <b>{focused.family_id}</b>.</span>
@@ -99,7 +101,7 @@ export default function FamilyReports() {
                     <Link to={`/families/${encodeURIComponent(r.family_id)}`}>Family {r.family_id}</Link>
                     {r.location ? <Link className="btn btn-sm" to={`/map?report=${encodeURIComponent(r.id)}`}><MapPin size={13} /> Show on map</Link> : <span>No location</span>}
                   </div>
-                  <div className="hx-report-actions"><ReportActions report={r} /></div>
+                  <div className="hx-report-actions"><ReportActions report={r} fallbackFocusId="hx-reports-heading" /></div>
                 </article>
               ))}
             </div>
