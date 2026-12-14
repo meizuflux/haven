@@ -5,12 +5,13 @@
 // backend on one origin, rebuilds an isolated disposable SQLite database with `just demo-data`,
 // then drives a real headless Chromium through the anonymous walkthrough:
 //
-//   landing -> operator preview -> initiate -> switch resident -> assert broadcast + shelter
-//   -> reload -> independent browser -> reset -> backend baseline unchanged
+//   Try Haven -> operator shell -> Compare plans -> edit a household -> issue the order
+//   -> switch to the resident view -> resident help -> operator Acknowledge/Resolve
+//   -> reload -> independent browser -> reset -> seed unchanged
 //
-// The demo reads its base data from the same-origin API and keeps visitor edits in a browser
-// overlay. Network evidence therefore must show /api requests and no /demo/*.json seed fallback.
-// No external deployment and no writes to the seeded database.
+// Every read and write goes through the browser's temporary server-side demo session. Network
+// evidence therefore must show session API requests (with X-Haven-Demo on mutations) and no
+// /demo/*.json seed fallback. No external deployment and no writes to the seeded database.
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -176,9 +177,27 @@ export async function stopProcess(proc, { graceMs = PROCESS_GRACE_MS } = {}) {
 }
 
 function ensureNodeModules(app) {
-  const bin = join(REPO, app, 'node_modules/.bin')
-  assert(existsSync(bin), `${app}/node_modules is missing. Run npm install in ${app} first.`)
+  const directory = join(REPO, app)
+  const bin = join(directory, 'node_modules/.bin')
+  if (!existsSync(bin)) {
+    log(`Installing ${app} dependencies from its lockfile…`)
+    run('npm', ['ci', '--no-audit', '--no-fund'], { cwd: directory })
+  }
   return bin
+}
+
+function prepareBackend() {
+  // uv keeps each checkout's environment under backend/.venv. Syncing is a fast no-op when it is
+  // already current, and the explicit interpreter keeps worktrees on the supported runtime.
+  run('uv', ['sync', '--locked'], {
+    cwd: join(REPO, 'backend'),
+    env: { ...process.env, UV_PYTHON: process.env.UV_PYTHON || '3.14' },
+  })
+}
+
+function expoWorkers() {
+  const raw = Number(process.env.HAVEN_EXPO_MAX_WORKERS)
+  return Number.isInteger(raw) && raw > 0 ? String(raw) : '2'
 }
 
 function buildFrontend() {
@@ -196,12 +215,13 @@ function buildResident() {
   const bin = ensureNodeModules('app')
   const out = join(BUILD, 'resident')
   rmSync(out, { recursive: true, force: true })
-  run(join(bin, 'expo'), ['export', '--platform', 'web', '--output-dir', out], {
+  run(join(bin, 'expo'), ['export', '--platform', 'web', '--output-dir', out, '--max-workers', expoWorkers()], {
     cwd: join(REPO, 'app'),
     // One origin: explicit web demo mode, assets under /resident/, and API calls relative to the page origin.
     env: {
       ...process.env,
       CI: '1',
+      EXPO_NO_TELEMETRY: '1',
       EXPO_PUBLIC_DEMO_MODE: '1',
       HAVEN_RESIDENT_BASE_URL: '/resident',
       EXPO_PUBLIC_API_SAME_ORIGIN: '1',
@@ -344,6 +364,83 @@ async function readBaseline(origin) {
   }
 }
 
+// The landing and comparison pages word their own summaries from the API metrics. The smoke test
+// deliberately does not re-implement that copy: it reads the rendered values and compares them with
+// the preview the same browser session fetched. Only the small contract checks live here.
+function placementOutcomes(metrics) {
+  const outcomes = metrics?.placement_outcomes
+  if (!outcomes || typeof outcomes !== 'object') return null
+  const count = (value) => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0)
+  return {
+    confirmed: count(outcomes.confirmed),
+    provisional: count(outcomes.provisional),
+    requires_intervention: count(outcomes.requires_intervention),
+  }
+}
+
+function interventionCount(metrics) {
+  const outcomes = placementOutcomes(metrics)
+  return outcomes ? outcomes.requires_intervention : null
+}
+
+// `unmet_households` counts per-household compatibility mismatches, not every unmet need. Zero
+// mismatches must never be rendered as every need being met while placements remain unresolved.
+const COMPLETENESS_CLAIMS = [/every listed need/i, /all needs (?:are )?met/i]
+
+function assertNoCompletenessClaim(text, where) {
+  for (const pattern of COMPLETENESS_CLAIMS) {
+    assert(!pattern.test(text), `${where} claims every need is met (${text.match(pattern)?.[0]})`)
+  }
+}
+
+function landingSummary(page) {
+  return page.evaluate(`(() => {
+    const rows = {};
+    for (const row of document.querySelectorAll('.lp-data-row')) {
+      const label = row.querySelector('span')?.innerText.trim();
+      const value = row.querySelector('b')?.innerText.trim();
+      if (label) rows[label] = value;
+    }
+    const metrics = {};
+    for (const item of document.querySelectorAll('.lp-metrics > div')) {
+      const label = item.querySelector('span')?.innerText.trim();
+      const value = item.querySelector('b')?.innerText.trim();
+      if (label) metrics[label] = value;
+    }
+    return { rows, metrics };
+  })()`)
+}
+
+function comparisonTableRow(page, frame, label) {
+  return page.evaluate(`(() => {
+    const doc = document.querySelector(${JSON.stringify(frame)})?.contentDocument;
+    const table = doc?.querySelector('table[aria-label="Nearest shelter and Haven plan comparison"]');
+    if (!table) return null;
+    const row = Array.from(table.tBodies[0]?.rows ?? [])
+      .find((tr) => (tr.cells[0]?.innerText ?? '').trim() === ${JSON.stringify(label)});
+    if (!row) return null;
+    return {
+      nearest: row.querySelector('.c-naive')?.innerText.trim() ?? null,
+      haven: row.querySelector('.c-personalized')?.innerText.trim() ?? null,
+    };
+  })()`)
+}
+
+function placementCards(page, frame) {
+  return page.evaluate(`(() => {
+    const doc = document.querySelector(${JSON.stringify(frame)})?.contentDocument;
+    const list = doc?.querySelector('ul[aria-label="Placement outcomes"]');
+    if (!list) return null;
+    const cards = {};
+    for (const item of list.querySelectorAll('li')) {
+      const label = item.querySelector('.lbl')?.innerText.trim();
+      const value = item.querySelector('.val')?.innerText.trim();
+      if (label) cards[label] = value;
+    }
+    return cards;
+  })()`)
+}
+
 function waitFrame(page, frame, text, timeoutMs = 45_000) {
   return page.waitFor(
     `(() => { const d = document.querySelector(${JSON.stringify(frame)})?.contentDocument; return !!d && d.body.innerText.includes(${JSON.stringify(text)}); })()`,
@@ -356,6 +453,85 @@ function waitFrameMissing(page, frame, text, timeoutMs = 45_000) {
     `(() => { const d = document.querySelector(${JSON.stringify(frame)})?.contentDocument; return !!d && !d.body.innerText.includes(${JSON.stringify(text)}); })()`,
     { label: `${frame} no longer contains ${JSON.stringify(text)}`, timeoutMs },
   )
+}
+
+const DIALOG = '[role="dialog"]'
+
+function frameDocumentExpression(frame) {
+  return frame
+    ? `const root = document.querySelector(${JSON.stringify(frame)})?.contentDocument; if (!root) return false;`
+    : 'const root = document;'
+}
+
+function waitDialog(page, text, { frame = null, timeoutMs = 20_000 } = {}) {
+  return page.waitFor(
+    `(() => {
+      ${frameDocumentExpression(frame)}
+      const dialog = root.querySelector(${JSON.stringify(DIALOG)});
+      return !!dialog && dialog.innerText.toLowerCase().includes(${JSON.stringify(text.toLowerCase())});
+    })()`,
+    { label: `dialog contains ${JSON.stringify(text)}`, timeoutMs },
+  )
+}
+
+function waitDialogGone(page, { frame = null, timeoutMs = 20_000 } = {}) {
+  return page.waitFor(
+    `(() => {
+      ${frameDocumentExpression(frame)}
+      return !root.querySelector(${JSON.stringify(DIALOG)});
+    })()`,
+    { label: 'dialog closed', timeoutMs },
+  )
+}
+
+async function fillDialogField(page, labelText, value, { frame = null } = {}) {
+  return page.evaluate(`(() => {
+    ${frameDocumentExpression(frame)}
+    const dialog = root.querySelector(${JSON.stringify(DIALOG)});
+    if (!dialog) return false;
+    const label = Array.from(dialog.querySelectorAll('label')).find((item) => item.textContent.includes(${JSON.stringify(labelText)}));
+    const field = label?.querySelector('input, textarea, select');
+    if (!field) return false;
+    const proto = field instanceof root.defaultView.HTMLTextAreaElement
+      ? root.defaultView.HTMLTextAreaElement.prototype
+      : field instanceof root.defaultView.HTMLSelectElement
+        ? root.defaultView.HTMLSelectElement.prototype
+        : root.defaultView.HTMLInputElement.prototype;
+    const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+    descriptor.set.call(field, ${JSON.stringify(value)});
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`)
+}
+
+async function clickDialogName(page, names, { frame = null } = {}) {
+  for (const name of names) {
+    const present = await page.evaluate(`(() => {
+      ${frameDocumentExpression(frame)}
+      const dialog = root.querySelector(${JSON.stringify(DIALOG)});
+      if (!dialog) return false;
+      const wanted = ${JSON.stringify(name)}.toLowerCase().replace(/\\s+/g, ' ').trim();
+      return Array.from(dialog.querySelectorAll('button, a, [role="button"]')).some((el) => {
+        if (el.disabled) return false;
+        const label = (el.getAttribute('aria-label') || el.innerText || el.textContent || '').toLowerCase().replace(/\\s+/g, ' ').trim();
+        return label === wanted || label.includes(wanted);
+      });
+    })()`)
+    if (present) return page.clickName(name, { frame, within: DIALOG })
+  }
+  throw new Error(`dialog has none of: ${names.join(', ')}`)
+}
+
+async function browserFetch(page, path, init = {}) {
+  return page.evaluate(`fetch(${JSON.stringify(path)}, ${JSON.stringify({
+    credentials: 'same-origin',
+    headers: { Accept: 'application/json' },
+    ...init,
+  })}).then(async (response) => ({
+    status: response.status,
+    body: await response.json().catch(() => null),
+  }))`)
 }
 
 function browserEvidence(page) {
@@ -419,6 +595,7 @@ async function cleanup(state) {
 }
 
 export async function main() {
+  if (flag('--serve')) return serveLocal()
   const state = {
     runId: randomUUID(),
     startedAt: new Date().toISOString(),
@@ -468,6 +645,7 @@ export async function main() {
 
     state.stage = 'database'
     log('\n== Isolated backend database ==')
+    prepareBackend()
     run('just', ['demo-data'], {
       cwd: join(REPO, 'backend'),
       env: { ...process.env, DATABASE_PATH: APP_DB, DEMO_DATABASE_PATH: DB },
@@ -501,7 +679,7 @@ export async function main() {
     const personalizedUnmet = baseline.preview.personalized.unmet_households
     log(
       `baseline: ${baseline.householdCount} households, resident ${DEMO_RESIDENT_ID} -> ${expectedShelterId} ${expectedShelter}, ` +
-        `nearest unmet ${naiveUnmet}, Haven unmet ${personalizedUnmet}`,
+        `nearest mismatches ${naiveUnmet}, Haven mismatches ${personalizedUnmet}`,
     )
 
     state.stage = 'browser'
@@ -548,25 +726,67 @@ export async function main() {
 
     pageA = await launchBrowser()
     state.pageA = pageA
-    log('\n== Browser A: landing, compare, initiate, resident, reload, reset ==')
+    log('\n== Browser A: landing, compare, edit, order, resident help, reset ==')
 
-    await check('landing page renders the public entry points', async () => {
+    await check('landing starts the demo from one Try Haven call to action', async () => {
       await pageA.goto(`${origin}/`)
-      await pageA.waitFor('document.body.innerText.includes("One order.")', { label: 'landing hero' })
+      await pageA.waitFor('document.body.innerText.trim().length > 0', { label: 'landing content' })
+      const preview = baseline.preview
+      const seededTotals = `${preview.naive.unmet_households.toLocaleString()} → ${preview.personalized.unmet_households.toLocaleString()}`
+      const capacityTotals = `${preview.naive.people_over_capacity.toLocaleString()} → ${preview.personalized.people_over_capacity.toLocaleString()}`
+      const nearestIntervention = interventionCount(preview.naive)
+      const havenIntervention = interventionCount(preview.personalized)
+      const interventionTotals = nearestIntervention == null || havenIntervention == null
+        ? 'Unknown'
+        : `${nearestIntervention.toLocaleString()} → ${havenIntervention.toLocaleString()}`
+      const deficits = preview.personalized?.resource_deficits
+      const deficitsReported = Boolean(deficits && typeof deficits === 'object')
+      const positiveDeficits = deficitsReported
+        ? Object.entries(deficits).filter(([, units]) => typeof units === 'number' && Number.isFinite(units) && units > 0)
+        : []
+      await pageA.waitFor(`document.body.innerText.includes(${JSON.stringify(seededTotals)})`, {
+        label: 'seeded landing metrics',
+        timeoutMs: 30_000,
+      })
+      await pageA.waitFor('document.body.innerText.includes("Household compatibility mismatches")', {
+        label: 'landing compatibility mismatch row',
+        timeoutMs: 30_000,
+      })
+      const links = await pageA.evaluate('Array.from(document.querySelectorAll("a")).map((a) => a.getAttribute("href"))')
+      assert(links.includes('/demo/operator'), 'landing has no /demo/operator link from Try Haven')
+      assert(!links.includes('/demo/resident'), 'landing still links directly to the resident view')
       const text = await pageA.text()
-      for (const expected of ['One order.', 'Start the walkthrough', 'Resident view', 'No sign-in', 'Synthetic data']) {
-        assert(text.includes(expected), `landing is missing ${JSON.stringify(expected)}`)
+      const { rows, metrics } = await landingSummary(pageA)
+      assert(!text.includes('Households with unmet needs'), 'landing still presents mismatches as unmet needs')
+      assert(rows['Household compatibility mismatches'] === seededTotals, `landing shows ${rows['Household compatibility mismatches']} mismatches, preview says ${seededTotals}`)
+      assert(rows['People over shelter capacity'] === capacityTotals, `landing shows ${rows['People over shelter capacity']} people over capacity, preview says ${capacityTotals}`)
+      assert(rows['Placements requiring intervention'] === interventionTotals, `landing shows ${rows['Placements requiring intervention']} intervention placements, preview says ${interventionTotals}`)
+      const deficitsRow = rows['Quantified resource deficits']
+      assert(typeof deficitsRow === 'string' && deficitsRow.length > 0, 'landing is missing the quantified resource deficits row')
+      if (!deficitsReported) {
+        assert(deficitsRow === 'Not reported', `landing shows ${JSON.stringify(deficitsRow)} deficits although the preview did not report them`)
+      } else if (positiveDeficits.length === 0) {
+        assert(deficitsRow === 'None reported', `landing shows ${JSON.stringify(deficitsRow)} deficits although the reported map has none`)
+      } else {
+        assert(deficitsRow !== 'None reported' && deficitsRow !== 'Not reported', `landing hides reported resource deficits: ${deficitsRow}`)
+        for (const [resource, units] of positiveDeficits) {
+          assert(deficitsRow.includes(units.toLocaleString()), `landing omits the reported ${resource} deficit of ${units}`)
+        }
       }
-      const links = await pageA.evaluate('Array.from(document.querySelectorAll("a")).map((a) => a.href)')
-      assert(links.includes(`${origin}/demo/operator`), 'landing has no /demo/operator link')
+      assert(metrics.households === preview.personalized.households.toLocaleString(), `landing shows ${metrics.households} households, preview says ${preview.personalized.households}`)
+      assert(metrics.people === preview.personalized.people.toLocaleString(), `landing shows ${metrics.people} people, preview says ${preview.personalized.people}`)
+      assert(metrics.shelters === preview.personalized.shelters.length.toLocaleString(), `landing shows ${metrics.shelters} shelters, preview says ${preview.personalized.shelters.length}`)
+      assertNoCompletenessClaim(text, 'landing')
+      await pageA.clickName('Try Haven')
+      await pageA.waitFor('location.pathname === "/demo/operator"', { label: 'Try Haven route' })
+      await waitFrame(pageA, DASH, 'Issue evacuation order')
       await pageA.screenshot(join(ARTIFACTS, '01-landing.png'))
-      return 'hero, both entry links, three demo facts'
+      return `Try Haven -> /demo/operator with ${seededTotals} household compatibility mismatches and ${interventionTotals} intervention placements`
     })
 
     await check('operator dashboard mounts inside the demo shell', async () => {
-      await pageA.goto(`${origin}/demo/operator`)
       await waitFrame(pageA, DASH, 'All clear')
-      await waitFrame(pageA, DASH, 'Initiate hurricane')
+      await waitFrame(pageA, DASH, 'Issue evacuation order')
       const text = await pageA.frameText(DASH)
       assert(text.includes(baseline.disaster.name), 'dashboard does not show the seeded disaster')
       assert(!/sign in/i.test(text), 'operator dashboard still asks for a sign-in')
@@ -577,32 +797,103 @@ export async function main() {
       return 'peace dashboard at /dashboard/ with no sign-in gate'
     })
 
-    await check('evacuation comparison shows measured nearest-vs-personalized totals', async () => {
-      await pageA.clickText('Evacuation preview', { frame: DASH })
+    await check('Compare plans matches the session preview for mismatches and placement outcomes', async () => {
+      await pageA.clickName('Compare plans', { frame: DASH })
       await waitFrame(pageA, DASH, 'Nearest shelter vs Haven', 90_000)
-      const headline = `Haven meets every listed need: 0 vs ${naiveUnmet.toLocaleString()} households with unmet needs`
-      await waitFrame(pageA, DASH, headline, 90_000)
+      const session = await browserFetch(pageA, `/api/demo/operator/disasters/${baseline.disaster.id}/evacuation/preview`)
+      assert(
+        session.status === 200 && session.body?.naive && session.body?.personalized,
+        `session evacuation preview did not load: ${session.status} ${JSON.stringify(session.body)}`,
+      )
+      const preview = session.body
+      const nearestUnmet = preview.naive.unmet_households
+      const havenUnmet = preview.personalized.unmet_households
+      const households = preview.personalized.households
+      await waitFrame(pageA, DASH, 'Household compatibility mismatches', 90_000)
+      const row = await comparisonTableRow(pageA, DASH, 'Household compatibility mismatches')
+      assert(row, 'comparison table is missing the household compatibility mismatch row')
+      assert(row.nearest === nearestUnmet.toLocaleString(), `comparison nearest column is ${row.nearest}, session preview says ${nearestUnmet}`)
+      assert(row.haven === havenUnmet.toLocaleString(), `comparison Haven column is ${row.haven}, session preview says ${havenUnmet}`)
       const text = await pageA.frameText(DASH)
-      assert(personalizedUnmet === 0, `API personalized unmet total is ${personalizedUnmet}, expected 0`)
-      assert(text.includes('Households with unmet needs'), 'comparison table is missing')
-      assert(text.includes(`${baseline.householdCount.toLocaleString()} households`), 'comparison household count is missing')
+      const nearestLabel = `Nearest: ${nearestUnmet.toLocaleString()}`
+      assert(new RegExp(`(?<![\\d,])${nearestLabel}(?![\\d,])`).test(text), `comparison is missing the nearest-shelter mismatch total ${nearestUnmet}`)
+      const householdLabel = `${households.toLocaleString()} households`
+      assert(new RegExp(`(?<![\\d,])${householdLabel}`).test(text), 'comparison household count is missing')
+      assertNoCompletenessClaim(text, 'comparison')
+
+      // Placement outcomes are additive; confirm the cards whenever the server reports the map.
+      const outcomes = placementOutcomes(preview.personalized)
+      await waitFrame(pageA, DASH, 'Confirmed placements', 45_000)
+      const cards = await placementCards(pageA, DASH)
+      assert(cards, 'comparison is missing the placement outcome cards')
+      const expectedCard = (value) => (value == null ? 'Unknown' : value.toLocaleString())
+      if (outcomes) {
+        assert(
+          outcomes.confirmed + outcomes.provisional + outcomes.requires_intervention === households,
+          `placement outcomes ${JSON.stringify(preview.personalized.placement_outcomes)} do not classify ${households} households exactly once`,
+        )
+        assert(cards['Confirmed placements'] === expectedCard(outcomes.confirmed), `confirmed placements card is ${cards['Confirmed placements']}, session preview says ${outcomes.confirmed}`)
+        assert(cards['Provisional placements'] === expectedCard(outcomes.provisional), `provisional placements card is ${cards['Provisional placements']}, session preview says ${outcomes.provisional}`)
+        assert(cards['Requires intervention'] === expectedCard(outcomes.requires_intervention), `requires-intervention card is ${cards['Requires intervention']}, session preview says ${outcomes.requires_intervention}`)
+        if (outcomes.provisional > 0 || outcomes.requires_intervention > 0) {
+          assert(
+            !/all [\d,]+ placements confirmed/i.test(text),
+            'comparison claims every placement is confirmed despite unresolved outcomes',
+          )
+          assert(
+            !/Neither plan has a household compatibility mismatch/i.test(text) || havenUnmet === 0,
+            'comparison says neither plan has a mismatch while Haven reports some',
+          )
+        }
+      } else {
+        assert(cards['Confirmed placements'] === 'Unknown', 'comparison shows a confirmed count although outcomes were not reported')
+        assert(cards['Provisional placements'] === 'Unknown', 'comparison shows a provisional count although outcomes were not reported')
+        assert(cards['Requires intervention'] === 'Unknown', 'comparison shows an intervention count although outcomes were not reported')
+      }
       await pageA.screenshot(join(ARTIFACTS, '02-compare.png'))
-      return `${headline}; ${baseline.householdCount} households from the live API preview`
+      const placementEvidence = outcomes
+        ? `${outcomes.confirmed} confirmed, ${outcomes.provisional} provisional, ${outcomes.requires_intervention} requiring intervention of ${households}`
+        : 'placement outcomes not reported'
+      return `table nearest ${nearestUnmet} / Haven ${havenUnmet} matched /api/demo/operator; ${placementEvidence}`
     })
 
-    await check('operator initiates the hurricane and broadcasts to all households', async () => {
-      await pageA.clickText('Initiate hurricane', { frame: DASH })
-      await waitFrame(pageA, DASH, 'Publishes a critical evacuation broadcast')
-      await pageA.clickText('Initiate', { frame: DASH })
+    await check('a real household edit is saved to the visitor session and survives reload', async () => {
+      const marker = 'Medical note from browser A'
+      await pageA.goto(`${origin}/dashboard/families/family_0001`)
+      await pageA.waitFor('document.body.innerText.includes("Family family_0001")', { label: 'family_0001 detail' })
+      await pageA.clickName('Edit profile')
+      await waitDialog(pageA, 'Edit family profile')
+      assert(await fillDialogField(pageA, 'Medical notes', marker), 'could not fill the Medical notes field')
+      await pageA.clickName('Save changes', { within: DIALOG })
+      await waitDialogGone(pageA)
+      await pageA.waitFor(`document.body.innerText.includes(${JSON.stringify(marker)})`, { label: 'saved family note' })
+
+      const stored = await browserFetch(pageA, '/api/demo/operator/families/family_0001')
+      assert(stored.status === 200, `session family read failed: ${stored.status}`)
+      assert(stored.body?.needs?.medical_notes === marker, 'the edit did not persist in the session database')
+
+      await pageA.reload()
+      await pageA.waitFor(`document.body.innerText.includes(${JSON.stringify(marker)})`, { label: 'persisted family note after reload' })
+      await pageA.screenshot(join(ARTIFACTS, '03-family-edit.png'))
+      return `family_0001 PATCH persisted ${JSON.stringify(marker)} across reload`
+    })
+
+    await check('operator issues the evacuation order from the scoped dialog', async () => {
+      await pageA.goto(`${origin}/demo/operator`)
+      await waitFrame(pageA, DASH, 'Issue evacuation order')
+      await pageA.clickName('Issue evacuation order', { frame: DASH })
+      await waitDialog(pageA, 'Issue evacuation order', { frame: DASH })
+      // The confirmation must come from the dialog, not the header button with the same name.
+      await pageA.clickName('Issue order', { frame: DASH, within: DIALOG })
+      await waitDialogGone(pageA, { frame: DASH })
       await waitFrame(pageA, DASH, 'Evacuation active')
       await waitFrame(pageA, DASH, `${hurricaneName} · Cat ${hurricaneCategory}`)
-      assert(!(await pageA.frameText(DASH)).includes('Publishes a critical evacuation broadcast'), 'initiate dialog stayed open')
-      await pageA.screenshot(join(ARTIFACTS, '03-initiated.png'))
-      return `${broadcastTitle}; status active in this browser`
+      await pageA.screenshot(join(ARTIFACTS, '04-issued.png'))
+      return `${broadcastTitle}; status active in the visitor session`
     })
 
-    await check('resident view shows the broadcast above the matching assigned shelter', async () => {
-      await pageA.clickText('Resident view')
+    await check('resident view reads the same active order and assigned shelter', async () => {
+      await pageA.clickName('Resident view')
       await pageA.waitFor('location.pathname === "/demo/resident"', { label: '/demo/resident route' })
       await waitFrame(pageA, RES, 'Your assigned shelter')
       await waitFrame(pageA, RES, broadcastTitle)
@@ -613,17 +904,17 @@ export async function main() {
       assert(!text.includes('Set up your household'), 'resident still asks for onboarding')
       assert(!/sign in/i.test(text), 'resident still asks for a sign-in')
       assert(text.indexOf(broadcastTitle) < text.indexOf(expectedShelter), 'broadcast is not above the assigned shelter')
-      const overlay = await pageA.evaluate('JSON.parse(localStorage.getItem("haven.demo.scenario.v1") || "null")')
-      assert(overlay?.hurricane?.phase === 'active', 'browser overlay did not record the active hurricane')
-      assert(overlay?.hurricane_update_id, 'browser overlay did not record the broadcast id')
-      await pageA.screenshot(join(ARTIFACTS, '04-resident.png'))
-      return `${broadcastTitle} above ${expectedShelterId} ${expectedShelter}`
+
+      const plan = await browserFetch(pageA, `/api/demo/resident/families/${DEMO_RESIDENT_ID}/plan`)
+      assert(plan.status === 200 && plan.body?.shelter?.id === expectedShelterId, 'resident session plan is missing the assigned shelter')
+      await pageA.screenshot(join(ARTIFACTS, '05-resident.png'))
+      return `${broadcastTitle} above ${expectedShelterId} ${expectedShelter} from /api/demo/resident`
     })
 
     await check('shelter-targeted broadcast for another shelter does not leak to the demo resident', async () => {
       const otherBroadcast = 'Shelter 08 parking update'
-      await pageA.clickText('Operator dashboard')
-      await pageA.clickText('Broadcasts', { frame: DASH })
+      await pageA.clickName('Operator dashboard')
+      await pageA.clickName('Broadcasts', { frame: DASH })
       await waitFrame(pageA, DASH, 'New broadcast')
       const sentOther = await pageA.evaluate(`(() => {
         const doc = document.querySelector(${JSON.stringify(DASH)})?.contentDocument;
@@ -653,20 +944,20 @@ export async function main() {
         return opt.value;
       })()`)
       assert(sentOther, 'could not populate shelter-targeted broadcast form')
-      await pageA.clickText('Send info broadcast', { frame: DASH })
+      await pageA.clickName('Send info broadcast', { frame: DASH })
       await waitFrame(pageA, DASH, otherBroadcast)
-      await pageA.clickText('Resident view')
+      await pageA.clickName('Resident view')
       await waitFrame(pageA, RES, broadcastTitle)
-      await pageA.clickText('Updates', { frame: RES })
+      await pageA.clickName('Updates', { frame: RES })
       await waitFrame(pageA, RES, broadcastTitle)
       assert(!(await pageA.frameText(RES)).includes(otherBroadcast), 'shelter-targeted broadcast leaked to unrelated resident')
-      await pageA.clickText('Plan', { frame: RES })
+      await pageA.clickName('Plan', { frame: RES })
       return `broadcast targeted to ${sentOther} excluded from ${DEMO_RESIDENT_ID} (${expectedShelterId})`
     })
 
-    await check('resident help message reaches operator Family reports and plan-affecting edits stay disabled', async () => {
+    await check('resident help is a real report that the operator acknowledges and resolves', async () => {
       const helpMessage = 'Need water at home'
-      await pageA.clickText('Messages', { frame: RES })
+      await pageA.clickName('Messages', { frame: RES })
       await waitFrame(pageA, RES, 'Messages go to the coordination team')
       const typed = await pageA.evaluate(`(() => {
         const doc = document.querySelector(${JSON.stringify(RES)})?.contentDocument;
@@ -684,34 +975,31 @@ export async function main() {
       await waitFrame(pageA, RES, helpMessage)
       await waitFrame(pageA, RES, 'Sent')
 
-      await pageA.clickText('Operator dashboard')
-      await pageA.clickText('Family reports', { frame: DASH })
+      await pageA.clickName('Operator dashboard')
+      await pageA.clickName('Family reports', { frame: DASH })
       await waitFrame(pageA, DASH, helpMessage)
+      await pageA.clickName('Acknowledge', { frame: DASH })
+      await waitFrame(pageA, DASH, 'Acknowledged')
+      await pageA.clickName('Resolve', { frame: DASH })
+      await waitFrame(pageA, DASH, 'Resolved')
 
-      await pageA.clickText('Families', { frame: DASH })
-      await waitFrame(pageA, DASH, 'family_0001')
-      const recomputeDisabled = await pageA.evaluate(`(() => {
-        const doc = document.querySelector(${JSON.stringify(DASH)})?.contentDocument;
-        const btn = Array.from(doc?.querySelectorAll('button') || []).find((el) => el.innerText.includes('Recompute all plans'));
-        return !!btn?.disabled;
-      })()`)
-      assert(recomputeDisabled, 'Recompute all plans should be disabled in demo mode')
-      await pageA.clickText('Resident view')
-      await pageA.clickText('Plan', { frame: RES })
-      return 'resident help message synced to operator Family reports; Recompute all plans disabled'
+      const reports = await browserFetch(pageA, `/api/demo/operator/disasters/${baseline.disaster.id}/reports`)
+      const report = (reports.body?.reports ?? []).find((item) => item.message === helpMessage)
+      assert(report, 'the resident report is missing from the operator session')
+      assert(report.status === 'resolved', 'the report was not resolved in the session database')
+      await pageA.screenshot(join(ARTIFACTS, '06-reports.png'))
+      return `POST resident report -> Acknowledge -> Resolve (${report.id})`
     })
 
-    await check('reload preserves the active order in both views', async () => {
+    await check('reload preserves the active order and resolved report', async () => {
       await pageA.reload()
+      await waitFrame(pageA, DASH, 'Evacuation active')
+      await pageA.clickName('Family reports', { frame: DASH })
+      await waitFrame(pageA, DASH, 'Resolved')
+      await pageA.clickName('Resident view')
       await waitFrame(pageA, RES, broadcastTitle)
       await waitFrame(pageA, RES, expectedShelter)
-      await pageA.clickText('Operator dashboard')
-      await waitFrame(pageA, DASH, 'Evacuation active')
-      await pageA.clickText('Resident view')
-      await waitFrame(pageA, RES, broadcastTitle)
-      const overlay = await pageA.evaluate('JSON.parse(localStorage.getItem("haven.demo.scenario.v1") || "null")')
-      assert(overlay?.hurricane?.phase === 'active', 'active state did not survive reload')
-      return 'resident and operator frames still active after reload and view switching'
+      return 'active order and resolved report survived a reload'
     })
 
     log('\n== Browser B: independent browser profile ==')
@@ -728,10 +1016,8 @@ export async function main() {
       assert(!resident.includes(broadcastTitle), "second browser inherited the first browser's broadcast")
       assert(!resident.includes('OFFICIAL INSTRUCTION'), 'second browser inherited an official instruction')
       assert(resident.includes(expectedShelter), 'baseline resident plan is missing its shelter')
-      const overlay = await pageB.evaluate('JSON.parse(localStorage.getItem("haven.demo.scenario.v1") || "null")')
-      assert(!overlay?.hurricane || overlay.hurricane.phase === 'peace', 'second browser overlay is not at peace')
-      await pageB.screenshot(join(ARTIFACTS, '05-second-browser-baseline.png'))
-      return 'peace, no broadcast, baseline shelter, no active overlay'
+      await pageB.screenshot(join(ARTIFACTS, '07-second-browser-baseline.png'))
+      return 'peace, no broadcast, baseline shelter in an independent session'
     })
 
     await check('direct links and legacy redirects resolve on the single origin', async () => {
@@ -747,11 +1033,12 @@ export async function main() {
       await pageB.waitFor(`document.body.innerText.includes("Family ${DEMO_RESIDENT_ID}")`, {
         label: 'redirected family detail',
       })
-      const editDisabled = await pageB.evaluate(`(() => {
+      const edit = await pageB.evaluate(`(() => {
         const btn = Array.from(document.querySelectorAll('button')).find((el) => el.innerText.includes('Edit profile'));
-        return !!btn?.disabled;
+        return btn ? { disabled: !!btn.disabled } : null;
       })()`)
-      assert(editDisabled, 'Edit profile should be disabled in demo mode')
+      assert(edit, 'the family detail has no Edit profile button')
+      assert(!edit.disabled, 'Edit profile is still disabled in the demo')
       await pageB.goto(`${origin}/resident`)
       await pageB.waitFor('location.pathname === "/resident/" && document.body.innerText.includes("Your assigned shelter")', {
         label: 'direct /resident redirect',
@@ -763,36 +1050,81 @@ export async function main() {
       return '/dashboard/evacuation-preview, legacy /families/:id redirect, /resident -> /resident/, /resident/check'
     })
 
-    await check('reset restores both frames and keeps the baseline intact', async () => {
-      await pageA.clickText('Resident view')
+    await check('a second profile edits without changing the first profile', async () => {
+      const marker = 'Medical note from browser B'
+      await pageB.goto(`${origin}/dashboard/families/family_0002`)
+      await pageB.waitFor('document.body.innerText.includes("Family family_0002")', { label: 'family_0002 detail' })
+      await pageB.clickName('Edit profile')
+      await waitDialog(pageB, 'Edit family profile')
+      assert(await fillDialogField(pageB, 'Medical notes', marker), 'could not fill the Medical notes field in browser B')
+      await pageB.clickName('Save changes', { within: DIALOG })
+      await waitDialogGone(pageB)
+
+      const stored = await browserFetch(pageB, '/api/demo/operator/families/family_0002')
+      assert(stored.body?.needs?.medical_notes === marker, 'browser B edit did not persist')
+      const other = await browserFetch(pageA, '/api/demo/operator/families/family_0002')
+      assert(other.body?.needs?.medical_notes !== marker, "browser A saw browser B's private edit")
+      await pageB.screenshot(join(ARTIFACTS, '08-second-browser-edit.png'))
+      return 'browser B PATCH persisted only in browser B'
+    })
+
+    await check('reset restores browser A and leaves browser B untouched', async () => {
+      const aMarker = 'Medical note from browser A'
+      const bMarker = 'Medical note from browser B'
+      await pageA.clickName('Resident view')
       await waitFrame(pageA, RES, broadcastTitle)
-      await pageA.clickText('Reset demo')
-      await pageA.waitFor('document.body.innerText.includes("Restart the demo?")', { label: 'reset confirmation' })
-      await pageA.clickText('Restart demo')
+      await pageA.clickName('Reset demo')
+      await pageA.waitFor(`document.querySelector(${JSON.stringify(DIALOG)}) !== null`, { label: 'reset confirmation' })
+      await clickDialogName(pageA, ['Reset demo', 'Restart demo'])
       await waitFrameMissing(pageA, RES, broadcastTitle)
       await waitFrameMissing(pageA, RES, 'OFFICIAL INSTRUCTION')
       await waitFrame(pageA, RES, expectedShelter)
       await waitFrame(pageA, DASH, 'All clear')
       await waitFrameMissing(pageA, DASH, 'Evacuation active')
-      const overlay = await pageA.evaluate('JSON.parse(localStorage.getItem("haven.demo.scenario.v1") || "null")')
-      assert(!overlay?.hurricane || overlay.hurricane.phase === 'peace', 'reset overlay is not at peace')
-      await pageA.screenshot(join(ARTIFACTS, '06-reset.png'))
-      return 'both views back to peace, assigned shelter retained, no broadcast'
+
+      const family = await browserFetch(pageA, '/api/demo/operator/families/family_0001')
+      assert(family.body?.needs?.medical_notes !== aMarker, 'reset did not restore the edited household')
+      const reports = await browserFetch(pageA, `/api/demo/operator/disasters/${baseline.disaster.id}/reports`)
+      assert(!(reports.body?.reports ?? []).some((item) => item.message === 'Need water at home'), 'reset kept the resident report')
+
+      const stillB = await browserFetch(pageB, '/api/demo/operator/families/family_0002')
+      assert(stillB.body?.needs?.medical_notes === bMarker, 'resetting browser A changed browser B')
+      await pageB.goto(`${origin}/demo/operator`)
+      await waitFrame(pageB, DASH, 'All clear')
+      await pageA.screenshot(join(ARTIFACTS, '09-reset.png'))
+      return 'browser A back to peace, its edit and report gone; browser B edit retained'
     })
 
-    await check('shared seeded baseline is unchanged after the walkthrough', async () => {
+    await check('the operator ends an evacuation without discarding browser B edits', async () => {
+      const marker = 'Medical note from browser B'
+      await pageB.goto(`${origin}/demo/operator`)
+      await waitFrame(pageB, DASH, 'Issue evacuation order')
+      await pageB.clickName('Issue evacuation order', { frame: DASH })
+      await waitDialog(pageB, 'Issue evacuation order', { frame: DASH })
+      await pageB.clickName('Issue order', { frame: DASH, within: DIALOG })
+      await waitDialogGone(pageB, { frame: DASH })
+      await waitFrame(pageB, DASH, 'Evacuation active')
+      await pageB.clickName('End evacuation', { frame: DASH })
+      await waitDialog(pageB, 'End evacuation', { frame: DASH })
+      await pageB.clickName('End evacuation', { frame: DASH, within: DIALOG })
+      await waitDialogGone(pageB, { frame: DASH })
+      await waitFrame(pageB, DASH, 'All clear')
+
+      const family = await browserFetch(pageB, '/api/demo/operator/families/family_0002')
+      assert(family.body?.needs?.medical_notes === marker, 'ending the evacuation reset browser B edits')
+      return 'Issue evacuation order -> End evacuation returned browser B to peace with its edit intact'
+    })
+
+    await check('shared seeded baseline is unchanged after both sessions', async () => {
       const after = await readBaseline(origin)
       assert(after.fingerprint === baseline.fingerprint, 'the seeded database changed during the browser walkthrough')
       assert(after.householdCount === baseline.householdCount, 'household count changed')
       assert(after.stable.hurricane.phase === 'peace', 'seeded hurricane status was mutated')
-      await pageB.goto(`${origin}/demo/operator`)
-      await waitFrame(pageB, DASH, 'All clear')
-      assert(!(await pageB.frameText(DASH)).includes('Evacuation active'), 'second browser was affected by the first browser reset')
-      return `baseline fingerprint ${baseline.fingerprint.slice(0, 16)}… unchanged across reload and reset`
+      return `baseline fingerprint ${baseline.fingerprint.slice(0, 16)}… unchanged across edits, reset and isolation checks`
     })
 
     log('\n== Network evidence ==')
-    await check('walkthrough read the public demo API and never used a seed JSON fallback', async () => {
+    await check('walkthrough used the session routes and never requested a seed JSON fallback', async () => {
       const resources = await pageA.evaluate(`(() => {
         const paths = [];
         for (const frame of document.querySelectorAll('iframe')) {
@@ -804,31 +1136,45 @@ export async function main() {
       })()`)
       const apiPaths = server.requests.map((entry) => entry.path)
       for (const expected of [
-        '/api/demo/disasters',
-        `/api/demo/families/${DEMO_RESIDENT_ID}`,
-        `/api/demo/families/${DEMO_RESIDENT_ID}/plan`,
-        `/api/demo/disasters/${baseline.disaster.id}/families`,
+        '/api/demo/session',
+        '/api/demo/session/reset',
+        '/api/demo/operator/disasters',
+        `/api/demo/operator/families/${DEMO_RESIDENT_ID}`,
+        `/api/demo/resident/families/${DEMO_RESIDENT_ID}/plan`,
       ]) {
-        assert(apiPaths.some((path) => path === expected || path.startsWith(expected)), `no ${expected} request reached the origin`)
+        assert(apiPaths.some((path) => path === expected || path.startsWith(`${expected}?`)), `no ${expected} request reached the origin`)
       }
-      assert(resources.some((path) => path.startsWith('/api/demo/')), 'the browser did not use the public demo routes')
+      assert(resources.some((path) => path.startsWith('/api/demo/operator')), 'the operator did not use the session API routes')
+      assert(resources.some((path) => path.startsWith('/api/demo/resident')), 'the resident did not use the session API routes')
       assert(!resources.some((path) => /^\/demo\/.*\.json$/.test(path)), `seed JSON was requested: ${resources.filter((path) => path.endsWith('.json')).join(',')}`)
       assert(!apiPaths.some((path) => /^\/demo\/.*\.json$/.test(path)), 'the origin served a seed JSON fallback')
       assert(!apiPaths.some((path) => path === '/demo/v1/seed.json'), 'legacy v1 seed path was requested')
       assert(!apiPaths.some((path) => path === '/demo/seed.v1.json'), 'flat seed fallback was requested')
-      return `${apiPaths.filter((path) => path.startsWith('/api/')).length} API request(s), public demo routes used, 0 seed JSON requests`
+      return `${apiPaths.filter((path) => path.startsWith('/api/demo/operator') || path.startsWith('/api/demo/resident')).length} session API request(s), 0 seed JSON requests`
     })
 
-    await check('clean browser needed no login and the walkthrough wrote nothing to the shared API', async () => {
-      const apiRequests = server.requests.filter((entry) => entry.path.startsWith('/api/'))
-      const methods = Array.from(new Set(apiRequests.map((entry) => entry.method))).sort()
-      assert(methods.length === 1 && methods[0] === 'GET', `non-read API methods reached the server: ${methods.join(',')}`)
-      assert(apiRequests.every((entry) => entry.path.startsWith('/api/demo/')), 'a browser read escaped the isolated demo routes')
-      assert(!apiRequests.some((entry) => entry.path === '/api/auth/login'), 'the browser called the login endpoint')
-      assert(!apiRequests.some((entry) => entry.path.includes('/hurricane/initiate')), 'the browser called the shared initiate endpoint')
-      assert(!apiRequests.some((entry) => entry.path === '/api/families' || entry.path.startsWith('/api/families/')), 'the browser called the protected family routes')
-      assert(apiRequests.every((entry) => entry.status === 200), 'an API request failed')
-      return `${apiRequests.length} GET-only /api/demo requests; no login, initiate, or family write`
+    await check('browser writes were real POST/PATCH calls carrying X-Haven-Demo', async () => {
+      const proxied = server.requests.filter((entry) => entry.proxied && entry.path.startsWith('/api/'))
+      const writes = proxied.filter((entry) => !['GET', 'HEAD', 'OPTIONS'].includes((entry.method || '').toUpperCase()))
+      assert(writes.length > 0, 'the browser made no mutating API requests')
+      for (const entry of writes) {
+        assert(entry.demo_header === '1', `${entry.method} ${entry.path} did not carry X-Haven-Demo`)
+      }
+      const methods = new Set(writes.map((entry) => entry.method))
+      assert(methods.has('POST'), `no POST reached the API: ${[...methods].join(',')}`)
+      assert(methods.has('PATCH'), `no PATCH reached the API: ${[...methods].join(',')}`)
+      assert(writes.some((entry) => entry.path === `/api/demo/operator/disasters/${baseline.disaster.id}/hurricane/initiate`), 'the issue-order POST is missing')
+      assert(writes.some((entry) => entry.path === `/api/demo/operator/disasters/${baseline.disaster.id}/hurricane/reset`), 'the end-order POST is missing')
+      assert(writes.some((entry) => entry.path === `/api/demo/operator/disasters/${baseline.disaster.id}/updates`), 'the broadcast POST is missing')
+      assert(writes.some((entry) => entry.path.startsWith('/api/demo/resident/families/') && entry.path.endsWith('/reports')), 'the resident report POST is missing')
+      assert(writes.some((entry) => entry.method === 'PATCH' && entry.path.startsWith('/api/demo/operator/families/')), 'the household PATCH is missing')
+      assert(writes.some((entry) => entry.method === 'PATCH' && entry.path.startsWith('/api/demo/operator/reports/')), 'the report status PATCH is missing')
+
+      assert(!proxied.some((entry) => entry.path === '/api/auth/login'), 'the browser called the login endpoint')
+      assert(!proxied.some((entry) => entry.path.startsWith('/api/families') || entry.path.startsWith('/api/disasters') || entry.path.startsWith('/api/shelters') || entry.path.startsWith('/api/reports')), 'the browser called a non-demo protected route')
+      assert(!proxied.some((entry) => entry.path.includes('/hurricane/initiate') && !entry.path.startsWith('/api/demo/operator/')), 'the browser called the shared initiate endpoint')
+      assert(proxied.every((entry) => entry.status >= 200 && entry.status < 300), 'an API request failed')
+      return `${writes.length} mutating calls (${[...methods].sort().join(', ')}) with X-Haven-Demo; no login or shared route`
     })
 
     await check('both final builds and their assets were served from the single origin', async () => {
@@ -881,6 +1227,53 @@ export async function main() {
     throw error
   } finally {
     await cleanup(state)
+  }
+}
+
+async function serveLocal() {
+  mkdirSync(ARTIFACTS, { recursive: true })
+  mkdirSync(dirname(DB), { recursive: true })
+  let backend = null
+  let server = null
+  let stopping = false
+  let finish = () => {}
+  const stopped = new Promise((done) => {
+    finish = done
+  })
+  const stop = () => {
+    if (stopping) return
+    stopping = true
+    finish()
+  }
+  const signals = process.platform === 'win32' ? ['SIGINT', 'SIGTERM', 'SIGBREAK'] : ['SIGINT', 'SIGTERM', 'SIGHUP']
+  for (const signal of signals) process.once(signal, stop)
+  try {
+    ensureNodeModules('frontend')
+    ensureNodeModules('app')
+    prepareBackend()
+    const frontendDist = buildFrontend()
+    const residentDist = buildResident()
+    assemble(frontendDist, residentDist)
+    run('just', ['demo-data'], {
+      cwd: join(REPO, 'backend'),
+      env: { ...process.env, DATABASE_PATH: APP_DB, DEMO_DATABASE_PATH: DB },
+    })
+    backend = await startBackend()
+    server = await createOriginServer({
+      frontendDist: WWW,
+      residentDist: join(WWW, 'resident'),
+      apiOrigin: backend.origin,
+      logPath: LOG,
+    })
+    log(`\nHaven is available at ${server.origin}`)
+    log(`Isolated data: ${DB}`)
+    log('Press Ctrl-C to stop the server.')
+    await stopped
+  } finally {
+    for (const signal of signals) process.removeListener(signal, stop)
+    await server?.close()
+    await backend?.stop()
+    log('Stopped the local Haven server.')
   }
 }
 
