@@ -1,6 +1,6 @@
 // The resident app shell: a top bar, one pane per tab, and a bottom tab bar. On the web it is a
 // phone-width column; on a device it fills the screen.
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, Text, View } from 'react-native';
 import { SetupSheet } from '../components/resident/Household';
 import { Frame, TopBar } from '../components/resident/TopBar';
@@ -45,6 +45,11 @@ function Main() {
   const [seenChange, setSeenChange] = useState(changeKey);
   useEffect(() => { if (tab === 'updates') setSeen(updateIds); }, [tab, updateIds.join()]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (tab === 'plan') setSeenChange(changeKey); }, [tab, changeKey]);
+  const initialTab = useRef(true);
+  useEffect(() => {
+    if (initialTab.current) { initialTab.current = false; return; }
+    ready?.refresh();
+  }, [tab, ready?.refresh]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!ready) return null;
   const { state, view, steps, updating } = ready;
 
@@ -60,11 +65,17 @@ function Main() {
   const availability = d ? availabilityReport(d, view.now) : null;
   const stale = state.online && !!availability?.stale;
   const editNeeds = () => { setTab('household'); setEditing(true); };
+  const requestAssistance = (kind: 'transport' | 'other') => {
+    ready.sendMessage(kind === 'transport'
+      ? 'I need help with transportation to my assigned shelter.'
+      : 'I need other assistance with my evacuation plan.');
+    setTab('messages');
+  };
 
   const panes: Record<Tab, React.ReactNode> = {
     plan: (
       <PlanPane rec={rec} household={view.household} now={view.now} updating={updating} lastChange={view.lastChange}
-        instruction={view.instruction} onEditNeeds={ready.canEditHousehold ? editNeeds : undefined} onMessage={() => setTab('messages')} />
+        instruction={view.instruction} onEditNeeds={ready.canEditHousehold ? editNeeds : undefined} onMessage={() => setTab('messages')} onAssistance={requestAssistance} />
     ),
     prepare: <PreparePane steps={steps} checked={state.checked} onToggle={ready.toggleStep} />,
     updates: <UpdatesPane broadcasts={view.broadcasts} notices={state.notices} />,
@@ -106,7 +117,7 @@ function TabBar({ tab, onTab, badges }: { tab: Tab; onTab: (t: Tab) => void; bad
         const count = b.count ?? 0;
         const extra = count ? `, ${count} ${t.id === 'prepare' ? 'to do' : t.id === 'messages' ? 'not sent' : 'new'}` : b.dot ? ', changed' : '';
         return (
-          <Pressable key={t.id} role="tab" accessibilityRole="tab" aria-selected={on} accessibilityState={{ selected: on }} accessibilityLabel={t.label + extra}
+          <Pressable key={t.id} testID={`resident-tab-${t.id}`} role="tab" accessibilityRole="tab" aria-selected={on} accessibilityState={{ selected: on }} accessibilityLabel={t.label + extra}
             onPress={() => onTab(t.id)}
             style={({ pressed }) => [{ flex: 1, minHeight: 52, alignItems: 'center', justifyContent: 'center', gap: 3 }, pressed && { opacity: 0.6 }]}>
             <View style={{ width: 56, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center', backgroundColor: on ? c.greenLight : 'transparent' }}>
@@ -147,6 +158,8 @@ function Status({ error, onRetry, onSignOut, isDemo }: { error: string | null; o
 
 const NEW_HOUSEHOLD: Household = {
   id: 'new', adults: 1, children: 0, pets: false, wheelchairEntrance: 'no', poweredEquipment: 'no', vehicle: 'yes', transportHelp: 'no',
+  mobility: null, stepFreeAccess: null, equipmentPower: null, refrigeration: null, pickupRequired: null, petCount: null,
+  structured: true,
   location: { label: '', lat: 0, lng: 0 },
 };
 

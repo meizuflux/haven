@@ -63,7 +63,7 @@ export function Thread({ messages, online, onRetry }: { messages: Message[]; onl
 function Bubble({ message: m, onRetry }: { message: Message; onRetry: () => void }) {
   const { c, s } = useDash();
   return (
-    <View style={{ alignSelf: 'flex-end', maxWidth: '88%', gap: 4 }}>
+    <View testID={`resident-message-${m.id}`} style={{ alignSelf: 'flex-end', maxWidth: '88%', gap: 4 }}>
       <View style={{ paddingHorizontal: 14, paddingVertical: 10, borderRadius: 18, borderBottomRightRadius: 4,
         backgroundColor: c.green, borderWidth: 1, borderColor: m.state === 'failed' ? c.red : c.green }}>
         <Text style={[s.body, { color: c.onPrimary }]}>{m.body}</Text>
@@ -72,6 +72,9 @@ function Bubble({ message: m, onRetry }: { message: Message; onRetry: () => void
         <Mono>{clock(m.at)}</Mono>
         {m.state === 'sending' && <Text style={s.secondary}>Sending…</Text>}
         {m.state === 'sent' && <StatusLabel tone="neutral" icon="check">Sent</StatusLabel>}
+        {m.assistanceStatus && <StatusLabel testID={`resident-message-status-${m.id}`} tone={m.assistanceStatus === 'resolved' ? 'confirmed' : m.assistanceStatus === 'acknowledged' ? 'attention' : 'neutral'} icon={m.assistanceStatus === 'resolved' ? 'check-circle' : 'info'}>
+          {m.assistanceStatus === 'received' ? 'Received' : m.assistanceStatus === 'acknowledged' ? 'Acknowledged' : 'Resolved'}
+        </StatusLabel>}
         {m.state === 'failed' && <StatusLabel tone="critical" icon="alert-circle">Not sent. Your message is kept.</StatusLabel>}
       </View>
       {m.state === 'failed' && <View style={{ alignSelf: 'flex-end' }}><LinkButton title="Retry sending" icon="rotate-cw" onPress={onRetry} /></View>}
@@ -87,11 +90,11 @@ export function Composer({ sending, onSend }: { sending: boolean; onSend: (body:
   const send = () => { const body = draft.trim(); if (!body || sending) return; onSend(body); setDraft(''); };
   return (
     <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 8, padding: 10, backgroundColor: c.surface, borderTopWidth: 1, borderTopColor: c.border }}>
-      <TextInput value={draft} onChangeText={setDraft} multiline accessibilityLabel="Message the coordination desk"
+      <TextInput testID="resident-message-input" value={draft} onChangeText={setDraft} multiline accessibilityLabel="Message the coordination desk"
         placeholder="Message the coordination desk" placeholderTextColor={c.muted}
         style={{ flex: 1, minHeight: 44, maxHeight: 120, borderWidth: 1, borderColor: c.fieldBorder, borderRadius: 22, paddingHorizontal: 16, paddingVertical: 10,
           fontFamily: type.family, fontSize: 16, lineHeight: 22, color: c.text, backgroundColor: c.surface }} />
-      <Pressable accessibilityRole="button" accessibilityLabel={sending ? 'Sending message' : 'Send message'} disabled={!ready} onPress={send}
+      <Pressable testID="resident-message-send" accessibilityRole="button" accessibilityLabel={sending ? 'Sending message' : 'Send message'} disabled={!ready} onPress={send}
         style={({ pressed }) => [{ width: 44, height: 44, borderRadius: 22, backgroundColor: c.green, alignItems: 'center', justifyContent: 'center' }, (!ready || pressed) && { opacity: ready ? 0.7 : 0.4 }]}>
         <Icon name="send" size={19} color={c.onPrimary} />
       </Pressable>

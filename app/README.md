@@ -1,6 +1,6 @@
 # Haven mobile app
 
-React Native / Expo SDK 54 app for households in an emergency. It answers three questions: where to go, why it fits the household, and what to do next. Live authenticated accounts and native offline persistence are the default; explicit web demo builds (`EXPO_PUBLIC_DEMO_MODE=1`) read the public `/api/demo/...` views with a browser-owned overlay.
+React Native / Expo SDK 54 app for households in an emergency. It answers three questions: where to go, why it fits the household, and what to do next. Live authenticated accounts and native offline persistence are the default; explicit web demo builds (`EXPO_PUBLIC_DEMO_MODE=1`) use a server-side demo session scoped to the seeded household `family_0062`.
 
 ## Run it
 
@@ -18,7 +18,7 @@ npm start          # Expo dev server on http://localhost:8081
 - Scan the QR code with Expo Go for a phone. On a phone, set `EXPO_PUBLIC_API_BASE_URL` in `.env` to your computer's LAN IP (see `.env.example`), then restart with `npx expo start --clear`.
 
 For the anonymous public web demo, start the isolated demo backend (`cd ../backend && just demo-seed && just demo-dev`) and launch Expo web with `EXPO_PUBLIC_DEMO_MODE=1 npx expo start --web`.
-In web demo mode there is no sign-in: the app enters as the predefined demo household (`family_0062`), household edits are disabled to keep the precomputed shelter consistent, and **Reset demo** restores the starting scenario without changing the seeded database. On the deployed demo both builds share one origin and the `haven.demo.scenario.v1` browser store.
+In web demo mode there is no sign-in: the app creates or resumes a server-side session as `family_0062`, sends same-origin credentials, and serializes first use with the `haven-demo-session` Web Lock. Household edits, help requests and operator report statuses live in that disposable session, not a browser overlay. **Reset demo** resets only this browser’s session and clears its cached resident checklist and unsent messages before reloading; a reset from the shared demo shell clears that cache too.
 
 ## What's in the app
 
@@ -40,9 +40,9 @@ Five tabs:
 | Shelters | `GET /api/shelters?disaster_id=…` |
 | Hurricane phase | `GET /api/disasters/{id}/hurricane` |
 | Official updates | `GET /api/disasters/{id}/updates` |
-| Messages | `POST /api/families/{id}/reports` (`need_help`, idempotent `client_request_id`) |
+| Messages | `POST /api/families/{id}/reports` (`need_help`, idempotent `client_request_id`) and `GET /api/families/{id}/reports` for received/acknowledged/resolved status |
 
-Data refreshes every 30 seconds. If the backend can't be reached, the app keeps showing the last data it loaded and marks it as saved, with the time.
+Data refreshes every 30 seconds, on window focus and when switching tabs. If the backend can't be reached, the app keeps showing the last data it loaded and marks it as saved, with the time.
 
 ### Who picks the shelter
 
@@ -50,16 +50,31 @@ The backend's allocation plan picks the shelter. The app's rules in `src/residen
 
 ### What the app never says
 
-- **No confirmed placement:** "Recommended", "availability reported" and "space counted in the coordinators' plan" are shown separately.
+- **No confirmed placement:** only an explicit `placement_status: "confirmed"` plan is shown as recommended. Provisional, requires-intervention and legacy plans are shown as assigned but not confirmed, and a counted space never becomes a confirmed reservation in those states.
 - **No delivery claims:** messages are only "Sent" or "Not sent", never delivered or read.
 
 ### Limits of the current backend
 
 - **No routes:** it has no road closures, routes or travel times, so the app shows a labelled straight-line distance.
 - **No replies:** coordinator replies aren't available, so messages are one-way.
-- **Needs stored as text:** wheelchair access, powered equipment and transport help are stored in the free-text `accessibility_notes` and `other_special_care` fields. Any accessibility note makes the backend require a wheelchair-accessible shelter.
-- **No backup power data:** shelters don't report backup power, so that need always shows as unconfirmed.
+- **Needs have explicit unknowns:** mobility, step-free access, equipment power, refrigeration, animal count and pickup are nullable structured fields; `null` means unknown. Older profiles keep their note-based answers and are not interpreted as new exact requirements. Any accessibility note still makes the backend require a wheelchair-accessible shelter.
+- **No backup power data:** shelters may report powered, refrigerated, accessible and pet spaces; when those counts are omitted, the need shows as unconfirmed rather than inferred.
 - **No address entry:** new households are placed at the centre of the listed shelters.
+
+## Integration selectors
+
+Expo web renders `testID` as `data-testid`. Stable resident selectors:
+
+| Selector | Element |
+|---|---|
+| `resident-tab-plan`, `resident-tab-prepare`, `resident-tab-updates`, `resident-tab-messages`, `resident-tab-household` | Bottom tabs |
+| `resident-household-edit` / `resident-household-save` / `resident-household-create` | Household editor actions |
+| `resident-request-transport` / `resident-request-other` | Assistance request actions in the plan |
+| `resident-message-input` / `resident-message-send` | Coordination message composer |
+| `resident-message-<client_request_id>` | One help-request bubble |
+| `resident-message-status-<client_request_id>` | Received / acknowledged / resolved status |
+| `resident-placement-status` | Placement wording: confirmed, provisional, requires intervention, or legacy not reported |
+| `resident-space-status` | Space statement; unresolved placements never claim a confirmed reservation |
 
 ## Code
 

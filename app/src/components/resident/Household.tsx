@@ -12,12 +12,40 @@ export function HouseholdFit({ household, rec, onEdit, heading }: { household: H
   const { c, s } = useDash();
   const checks = rec.destination?.checks ?? [];
   const answer = (a: Answer) => (a === 'yes' ? 'Needed' : 'Not sure');
+  const needed = (value: boolean | null) => value === null ? 'Unknown' : value ? 'Needed' : 'Not needed';
+  // An unanswered pickup question is pending, not a request and not a confirmed "no".
+  const pickup = household.pickupRequired === null ? 'Pending' : household.pickupRequired ? 'Needed' : 'Not needed';
+  const mobility = household.mobility === null ? 'Unknown' : household.mobility === 'wheelchair' ? 'Wheelchair' : household.mobility === 'assisted' ? 'Assisted' : 'Independent';
+  const pets = household.petCount === null
+    ? (household.structured ? 'Unknown' : 'Yes')
+    : household.petCount === 0 ? 'None' : String(household.petCount);
   const tiles: { key: string; glyph: GlyphName; value: string; label: string; requirement?: Requirement }[] = [
     { key: 'adults', glyph: 'adult', value: String(household.adults), label: household.adults === 1 ? 'Adult' : 'Adults' },
     ...(household.children > 0 ? [{ key: 'children', glyph: 'child' as const, value: String(household.children), label: household.children === 1 ? 'Child' : 'Children', requirement: 'children' as const }] : []),
-    ...(household.pets ? [{ key: 'pets', glyph: 'paw' as const, value: 'Yes', label: 'Pets', requirement: 'pets' as const }] : []),
-    ...(household.wheelchairEntrance !== 'no' ? [{ key: 'wheel', glyph: 'wheelchair' as const, value: answer(household.wheelchairEntrance), label: 'Step-free entry', requirement: 'wheelchairEntrance' as const }] : []),
-    ...(household.poweredEquipment !== 'no' ? [{ key: 'power', glyph: 'power' as const, value: answer(household.poweredEquipment), label: 'Backup power', requirement: 'poweredEquipment' as const }] : []),
+    ...((household.structured || household.pets) ? [{ key: 'pets', glyph: 'paw' as const, value: pets, label: household.petCount === 1 ? 'Pet' : 'Pets',
+      requirement: (household.petCount !== null && household.petCount > 0) || (!household.structured && household.pets) ? 'pets' as const : undefined }] : []),
+    ...(household.structured
+      ? [{ key: 'mobility', glyph: 'wheelchair' as const, value: mobility, label: 'Mobility support' }]
+      : household.wheelchairEntrance !== 'no'
+        ? [{ key: 'wheel', glyph: 'wheelchair' as const, value: answer(household.wheelchairEntrance), label: 'Step-free entry', requirement: 'wheelchairEntrance' as const }]
+        : []),
+    ...(household.structured
+      ? [{ key: 'stepfree', glyph: 'wheelchair' as const, value: needed(household.stepFreeAccess), label: 'Step-free access',
+        requirement: household.stepFreeAccess !== false || household.mobility === 'wheelchair' ? 'wheelchairEntrance' as const : undefined }]
+      : []),
+    ...(household.structured
+      ? [{ key: 'power', glyph: 'power' as const, value: needed(household.equipmentPower), label: 'Equipment power',
+        requirement: household.equipmentPower !== false ? 'poweredEquipment' as const : undefined }]
+      : household.poweredEquipment !== 'no'
+        ? [{ key: 'power', glyph: 'power' as const, value: answer(household.poweredEquipment), label: 'Backup power', requirement: 'poweredEquipment' as const }]
+        : []),
+    ...(household.structured
+      ? [{ key: 'refrigeration', glyph: 'refrigeration' as const, value: needed(household.refrigeration), label: 'Refrigeration',
+        requirement: household.refrigeration !== false ? 'refrigeration' as const : undefined }]
+      : []),
+    ...(household.structured
+      ? [{ key: 'pickup', glyph: 'pickup' as const, value: pickup, label: 'Pickup assistance' }]
+      : []),
     { key: 'car', glyph: 'car', value: household.vehicle === 'yes' ? 'Yes' : household.vehicle === 'no' ? 'No' : 'Not sure', label: 'Vehicle' },
   ];
 
@@ -25,7 +53,7 @@ export function HouseholdFit({ household, rec, onEdit, heading }: { household: H
     <View style={s.section}>
       <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
         <Heading>{heading}</Heading>
-        {onEdit && <LinkButton title="Edit" icon="edit-2" onPress={onEdit} />}
+        {onEdit && <LinkButton testID="resident-household-edit" title="Edit" icon="edit-2" onPress={onEdit} />}
       </View>
       <View style={[s.panel, { paddingVertical: 0 }]} accessibilityRole="list">
         {tiles.map((tile, index) => {
@@ -106,6 +134,26 @@ function Count({ label, value, min = 0, max = 20, onChange }: { label: string; v
   );
 }
 
+function TriState({ label, value, onChange }: { label: string; value: boolean | null; onChange: (value: boolean | null) => void }) {
+  return (
+    <Choice label={label} value={value === null ? 'unknown' : value ? 'yes' : 'no'}
+      onChange={(v) => onChange(v === 'unknown' ? null : v === 'yes')}
+      options={[{ value: 'yes', label: 'Yes' }, { value: 'no', label: 'No' }, { value: 'unknown', label: 'Unknown' }]} />
+  );
+}
+
+function PetField({ value, onChange }: { value: number | null; onChange: (value: number | null) => void }) {
+  const mode = value === null ? 'unknown' : value > 0 ? 'yes' : 'no';
+  return (
+    <>
+      <Choice label="Are pets coming with you?" value={mode}
+        onChange={(v) => onChange(v === 'unknown' ? null : v === 'yes' ? Math.max(1, value ?? 1) : 0)}
+        options={[{ value: 'yes', label: 'Yes' }, { value: 'no', label: 'No' }, { value: 'unknown', label: 'Unknown' }]} />
+      {mode === 'yes' && <Count label="Number of pets" value={value ?? 1} min={1} max={20} onChange={onChange} />}
+    </>
+  );
+}
+
 /** The household questions. The caller owns the draft, so answers survive a failed save. */
 export function NeedsFields({ draft, setDraft }: { draft: Household; setDraft: React.Dispatch<React.SetStateAction<Household>> }) {
   const { s } = useDash();
@@ -117,12 +165,14 @@ export function NeedsFields({ draft, setDraft }: { draft: Household; setDraft: R
         <Count label="Adults" value={draft.adults} min={1} onChange={(n) => set('adults', n)} />
         <Count label="Children" value={draft.children} onChange={(n) => set('children', n)} />
       </View>
-      <Choice label="Are pets coming with you?" value={draft.pets ? 'yes' : 'no'} onChange={(v) => set('pets', v === 'yes')}
-        options={[{ value: 'yes', label: 'Yes' }, { value: 'no', label: 'No' }]} />
-      <Choice label="Does anyone need a wheelchair-accessible entrance?" value={draft.wheelchairEntrance} onChange={(v) => set('wheelchairEntrance', v)} options={ANSWERS} />
-      <Choice label="Does anyone rely on powered essential equipment?" value={draft.poweredEquipment} onChange={(v) => set('poweredEquipment', v)} options={ANSWERS} />
+      <Choice label="Mobility support" value={draft.mobility ?? 'unknown'} onChange={(v) => set('mobility', v === 'unknown' ? null : v as Household['mobility'])}
+        options={[{ value: 'unknown', label: 'Unknown' }, { value: 'independent', label: 'Independent' }, { value: 'assisted', label: 'Assisted' }, { value: 'wheelchair', label: 'Wheelchair' }]} />
+      <TriState label="Is step-free access needed?" value={draft.stepFreeAccess} onChange={(v) => set('stepFreeAccess', v)} />
+      <TriState label="Does essential equipment need power?" value={draft.equipmentPower} onChange={(v) => set('equipmentPower', v)} />
+      <TriState label="Is refrigeration needed?" value={draft.refrigeration} onChange={(v) => set('refrigeration', v)} />
+      <TriState label="Is pickup assistance needed?" value={draft.pickupRequired} onChange={(v) => set('pickupRequired', v)} />
+      <PetField value={draft.petCount} onChange={(n) => { set('petCount', n); set('pets', (n ?? 0) > 0); }} />
       <Choice label="Do you have a vehicle you can use?" value={draft.vehicle} onChange={(v) => set('vehicle', v)} options={ANSWERS} />
-      <Choice label="Do you need help with transport?" value={draft.transportHelp} onChange={(v) => set('transportHelp', v)} options={ANSWERS} />
     </>
   );
 }
@@ -145,7 +195,7 @@ export function SetupSheet({ visible, household, onSave, onSignOut, error, isDem
             {error && <InlineNotice tone="critical" icon="alert-circle" title="Not saved">{error}</InlineNotice>}
           </ScrollView>
           <View style={{ padding: 20, paddingTop: 12, gap: 4, borderTopWidth: 1, borderTopColor: c.border }}>
-            <Action title="Create household" icon="check" onPress={() => onSave(draft)} />
+            <Action testID="resident-household-create" title="Create household" icon="check" onPress={() => onSave(draft)} />
             <LinkButton title={isDemo ? 'Reset demo' : 'Sign out'} icon={isDemo ? 'rotate-cw' : 'log-out'} tone="neutral" onPress={onSignOut} />
           </View>
         </View>

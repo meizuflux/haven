@@ -36,11 +36,11 @@ export function Mono({ children, style }: { children: React.ReactNode; style?: S
 }
 
 /** Icon + label status. The icon and words carry the meaning; color only reinforces it. */
-export function StatusLabel({ tone, icon, children, style }: { tone: Tone; icon: IconName; children: React.ReactNode; style?: StyleProp<ViewStyle> }) {
+export function StatusLabel({ tone, icon, children, style, testID }: { tone: Tone; icon: IconName; children: React.ReactNode; style?: StyleProp<ViewStyle>; testID?: string }) {
   const { c, s } = useDash();
   const color = toneColor(c, tone);
   return (
-    <View style={[s.status, style]}>
+    <View testID={testID} style={[s.status, style]}>
       <Icon name={icon} size={16} color={color} />
       <Text style={[s.statusText, { color: tone === 'neutral' ? c.text : color }]}>{children}</Text>
     </View>
@@ -82,11 +82,11 @@ export function Disclosure({ title, summary, children, defaultOpen = false }: { 
 }
 
 /** Text button with an icon; 44 px minimum target. */
-export function LinkButton({ title, icon, onPress, tone = 'primary', disabled }: { title: string; icon?: IconName; onPress: () => void; tone?: Tone; disabled?: boolean }) {
+export function LinkButton({ title, icon, onPress, tone = 'primary', disabled, testID }: { title: string; icon?: IconName; onPress: () => void; tone?: Tone; disabled?: boolean; testID?: string }) {
   const { c, s } = useDash();
   const color = toneColor(c, tone);
   return (
-    <Pressable accessibilityRole="button" accessibilityLabel={title} disabled={disabled} onPress={onPress}
+    <Pressable testID={testID} accessibilityRole="button" accessibilityLabel={title} disabled={disabled} onPress={onPress}
       style={({ pressed }) => [s.link, (pressed || disabled) && { opacity: 0.6 }]}>
       {icon && <Icon name={icon} size={17} color={color} />}
       <Text style={[s.linkText, { color }]}>{title}</Text>
@@ -95,11 +95,11 @@ export function LinkButton({ title, icon, onPress, tone = 'primary', disabled }:
 }
 
 /** Primary or secondary action. Only one primary action per screen state. */
-export function Action({ title, icon, onPress, variant = 'primary', disabled, busy }: { title: string; icon?: IconName; onPress: () => void; variant?: 'primary' | 'secondary'; disabled?: boolean; busy?: boolean }) {
+export function Action({ title, icon, onPress, variant = 'primary', disabled, busy, testID }: { title: string; icon?: IconName; onPress: () => void; variant?: 'primary' | 'secondary'; disabled?: boolean; busy?: boolean; testID?: string }) {
   const { c, s } = useDash();
   const primary = variant === 'primary';
   return (
-    <Pressable accessibilityRole="button" accessibilityLabel={title} accessibilityState={{ disabled: !!disabled, busy: !!busy }}
+    <Pressable testID={testID} accessibilityRole="button" accessibilityLabel={title} accessibilityState={{ disabled: !!disabled, busy: !!busy }}
       disabled={disabled || busy} onPress={onPress}
       style={({ pressed }) => [s.action, primary ? { backgroundColor: c.green } : { backgroundColor: c.surface, borderColor: c.green, borderWidth: 1 }, (pressed || disabled) && { opacity: 0.7 }]}>
       {icon && <Icon name={icon} size={18} color={primary ? c.onPrimary : c.green} />}
