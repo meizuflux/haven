@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { X } from 'lucide-react'
+import { ExternalLink, X } from 'lucide-react'
 import { api } from '../api'
 import type { Family } from '../api/types'
+import { isDemoMode } from '../demo/mode'
 import type { ShelterLevel } from '../lib/format'
 import { errorMessage, loadAllFamilies } from '../lib/ops'
 
@@ -100,4 +101,21 @@ export function useAllFamilies(disasterId: string | null, enabled = true) {
     return () => { active = false; clearInterval(t) }
   }, [disasterId, enabled])
   return { families, error }
+}
+
+// The demo shell owns the operator/resident switch. Navigate the top document so
+// the switch reflects the resident tab; the live build opens the resident web
+// export in a new tab instead.
+export function ResidentViewLink({ label = 'Open resident view' }: { label?: string }) {
+  const href = isDemoMode ? '/demo/resident' : '/resident/'
+  return (
+    <a
+      className="btn btn-sm"
+      href={href}
+      target={isDemoMode ? '_top' : '_blank'}
+      rel="noreferrer"
+    >
+      {label} <ExternalLink size={12} aria-hidden="true" />
+    </a>
+  )
 }

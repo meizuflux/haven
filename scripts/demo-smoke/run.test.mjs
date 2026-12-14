@@ -4,11 +4,13 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { freePort, startBackend, stopProcess } from './run.mjs'
+import { createOriginServer } from './serve.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = resolve(HERE, '../..')
@@ -171,6 +173,99 @@ test('stopProcess kills a TERM-resistant child after the group leader exits', { 
       }
     }
   } finally {
+    rmSync(runtime, { recursive: true, force: true })
+  }
+})
+
+test('the origin proxy preserves the browser Host header and query string', async () => {
+  const runtime = temporaryRuntime()
+  const seen = []
+  const upstream = createServer((req, res) => {
+    seen.push({ host: req.headers.host, url: req.url, demo: req.headers['x-haven-demo'] ?? null })
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+  })
+  await new Promise((done, fail) => {
+    upstream.once('error', fail)
+    upstream.listen(0, '127.0.0.1', done)
+  })
+  const upstreamPort = upstream.address().port
+  const frontend = join(runtime, 'frontend')
+  const resident = join(runtime, 'resident')
+  mkdirSync(frontend, { recursive: true })
+  mkdirSync(resident, { recursive: true })
+  writeFileSync(join(frontend, 'index.html'), '<!doctype html><title>frontend</title>')
+  writeFileSync(join(resident, 'index.html'), '<!doctype html><title>resident</title>')
+  const origin = await createOriginServer({
+    frontendDist: frontend,
+    residentDist: resident,
+    apiOrigin: `http://127.0.0.1:${upstreamPort}`,
+    logPath: join(runtime, 'access.jsonl'),
+  })
+  try {
+    const response = await fetch(`${origin.origin}/api/echo?disaster_id=golden_gate_hurricane`, {
+      headers: { 'X-Haven-Demo': '1' },
+    })
+    assert.equal(response.status, 200)
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0].host, new URL(origin.origin).host, 'proxy rewrote the browser Host header')
+    assert.equal(seen[0].url, '/api/echo?disaster_id=golden_gate_hurricane')
+    assert.equal(seen[0].demo, '1', 'proxy dropped the demo mutation header')
+    assert.equal(origin.requests.at(-1)?.demo_header, '1', 'origin log missed the demo mutation header')
+  } finally {
+    await origin.close()
+    await new Promise((done) => upstream.close(done))
+    rmSync(runtime, { recursive: true, force: true })
+  }
+})
+test('one origin redirects /app links and preserves the browser Host for the API', async () => {
+  const http = await import('node:http')
+  const { createOriginServer } = await import('./serve.mjs')
+  const runtime = temporaryRuntime()
+  const frontend = join(runtime, 'frontend')
+  const resident = join(runtime, 'resident')
+  mkdirSync(frontend, { recursive: true })
+  mkdirSync(resident, { recursive: true })
+  writeFileSync(join(frontend, 'index.html'), 'frontend')
+  writeFileSync(join(resident, 'index.html'), 'resident')
+  const upstream = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ host: req.headers.host }))
+  })
+  await new Promise((done) => upstream.listen(0, '127.0.0.1', done))
+  const server = await createOriginServer({
+    frontendDist: frontend,
+    residentDist: resident,
+    apiOrigin: `http://127.0.0.1:${upstream.address().port}`,
+  })
+  try {
+    const redirect = await fetch(`${server.origin}/app/family_0062`, { redirect: 'manual' })
+    assert.equal(redirect.status, 308)
+    assert.equal(redirect.headers.get('location'), '/resident/family_0062')
+
+    const host = await new Promise((done, fail) => {
+      const request = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: server.port,
+          path: '/api/demo/session',
+          method: 'POST',
+          headers: { host: 'demo.example' },
+        },
+        (response) => {
+          let body = ''
+          response.setEncoding('utf8')
+          response.on('data', (chunk) => (body += chunk))
+          response.on('end', () => done(JSON.parse(body).host))
+        },
+      )
+      request.on('error', fail)
+      request.end()
+    })
+    assert.equal(host, 'demo.example')
+  } finally {
+    await server.close()
+    await new Promise((done) => upstream.close(done))
     rmSync(runtime, { recursive: true, force: true })
   }
 })

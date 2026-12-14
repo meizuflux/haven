@@ -184,22 +184,32 @@ export class BrowserPage {
     return (await this.evaluate('document.body ? document.body.innerText : ""')) || ''
   }
 
-  /** Seed-independent helper: click the first button/link/tab whose visible text matches `text`. */
-  async clickText(text, { frame = null, timeoutMs = 15_000 } = {}) {
+  /**
+   * Click the first button/link/tab whose accessible name matches. `aria-label` wins over visible
+   * text, and `within` scopes the search (for example to an open dialog).
+   */
+  async clickName(name, { frame = null, within = null, timeoutMs = 15_000 } = {}) {
     const frameStart = frame ? `const root = document.querySelector(${JSON.stringify(frame)})?.contentDocument; if (!root) return false;` : 'const root = document;'
     const expression = `(() => {
       ${frameStart}
-      const wanted = ${JSON.stringify(text)}.toLowerCase().replace(/\\s+/g, ' ').trim();
-      const nodes = Array.from(root.querySelectorAll('button, a, [role="button"], [role="tab"], [role="link"]'))
+      const scope = ${JSON.stringify(within)} ? root.querySelector(${JSON.stringify(within)}) : root;
+      if (!scope) return false;
+      const wanted = ${JSON.stringify(name)}.toLowerCase().replace(/\\s+/g, ' ').trim();
+      const nodes = Array.from(scope.querySelectorAll('button, a, [role="button"], [role="tab"], [role="link"], [role="menuitem"]'))
         .filter((el) => !el.disabled && !el.getAttribute('aria-disabled'));
-      const label = (el) => (el.innerText || el.textContent || '').toLowerCase().replace(/\\s+/g, ' ').trim();
+      const label = (el) => (el.getAttribute('aria-label') || el.innerText || el.textContent || '').toLowerCase().replace(/\\s+/g, ' ').trim();
       const node = nodes.find((el) => label(el) === wanted) || nodes.find((el) => label(el).includes(wanted));
       if (!node) return false;
       node.scrollIntoView({ block: 'center' });
       node.click();
       return true;
     })()`
-    await this.waitFor(expression, { label: `click "${text}"`, timeoutMs })
+    await this.waitFor(expression, { label: `click accessible name "${name}"${within ? ` inside ${within}` : ''}`, timeoutMs })
+  }
+
+  /** Backwards-compatible alias for smoke text clicks; accessible names are preferred. */
+  async clickText(text, { frame = null, timeoutMs = 15_000 } = {}) {
+    return this.clickName(text, { frame, timeoutMs })
   }
 
   async screenshot(path) {

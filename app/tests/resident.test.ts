@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  broadcastsFromUpdates, familyPatch, householdFromFamily, instructionFromUpdates, recommendationFromPlan, shelterFromApi,
-  type ApiFamily, type ApiPlan, type ApiShelter,
+  broadcastsFromUpdates, familyCreateBody, familyPatch, householdFromFamily, instructionFromUpdates, recommendationFromPlan, shelterFromApi,
+  type ApiFamily, type ApiPlan, type ApiReport, type ApiShelter,
 } from '../src/resident/api';
 import { checklistAfterSync, preparationSteps } from '../src/resident/checklist';
-import { availabilityReport, describeChange } from '../src/resident/rules';
+import { mergeReportMessages, retryIdentity } from '../src/resident/reports';
+import { availabilityReport, describeChange, describePlacement, householdUnknowns } from '../src/resident/rules';
 import { clock, localMinute } from '../src/resident/time';
 
 const family: ApiFamily = {
@@ -47,9 +48,168 @@ test('household edits round-trip through the backend patch and keep unrelated no
   assert.equal(familyPatch({ ...edited, wheelchairEntrance: 'yes' }, family).needs.accessibility_notes, 'Uses a wheelchair');
 });
 
+test('structured requirements round-trip inside needs and keep unknown explicit', () => {
+  const structuredFamily: ApiFamily = {
+    ...family,
+    needs: {
+      ...family.needs, mobility: 'wheelchair', step_free_access: true, equipment_power: false,
+      refrigeration: null, pickup_required: true, pet_count: 2,
+    },
+  };
+  const household = householdFromFamily(structuredFamily, 'Home');
+  assert.equal(household.structured, true);
+  assert.equal(household.mobility, 'wheelchair');
+  assert.equal(household.stepFreeAccess, true);
+  assert.equal(household.equipmentPower, false);
+  assert.equal(household.refrigeration, null);
+  assert.equal(household.pickupRequired, true);
+  assert.equal(household.petCount, 2);
+
+  const patch = familyPatch({ ...household, mobility: 'assisted', equipmentPower: null }, structuredFamily);
+  assert.equal('mobility' in patch, false);
+  assert.equal(patch.needs.mobility, 'assisted');
+  assert.equal(patch.needs.equipment_power, null);
+  assert.equal(patch.needs.pet_count, 2);
+  const back = householdFromFamily({ ...structuredFamily, needs: { ...structuredFamily.needs, ...patch.needs } }, 'Home');
+  assert.equal(back.mobility, 'assisted');
+  assert.equal(back.equipmentPower, null);
+  assert.ok(householdUnknowns(back).includes('Whether anyone needs power for essential equipment'));
+
+  // Every structured field stays inside needs on PATCH, including explicit null unknowns.
+  const structuredKeys = ['mobility', 'step_free_access', 'equipment_power', 'refrigeration', 'pickup_required', 'pet_count'];
+  for (const key of structuredKeys) {
+    assert.ok(key in patch.needs, `${key} should be nested under needs`);
+    assert.equal(key in patch, false, `${key} must not sit at the top level`);
+  }
+  assert.equal(patch.needs.mobility, 'assisted');
+  assert.equal(patch.needs.step_free_access, true);
+  assert.equal(patch.needs.equipment_power, null);
+  assert.equal(patch.needs.refrigeration, null);
+  assert.equal(patch.needs.pickup_required, true);
+  assert.equal(patch.needs.pet_count, 2);
+});
+
+test('onboarding keeps all six structured requirement fields nested under needs', () => {
+  const draft = {
+    ...h(), structured: true, mobility: null, stepFreeAccess: false, equipmentPower: null,
+    refrigeration: true, pickupRequired: null, petCount: 3,
+  };
+  const body = familyCreateBody(draft, 'dis_1', { latitude: 26.2, longitude: -81.6 });
+  const needs = body.needs as Record<string, unknown>;
+  assert.equal(body.disaster_id, 'dis_1');
+  assert.equal(body.needs.mobility, null);
+  assert.equal(body.needs.step_free_access, false);
+  assert.equal(body.needs.equipment_power, null);
+  assert.equal(body.needs.refrigeration, true);
+  assert.equal(body.needs.pickup_required, null);
+  assert.equal(body.needs.pet_count, 3);
+  for (const key of ['mobility', 'step_free_access', 'equipment_power', 'refrigeration', 'pickup_required', 'pet_count']) {
+    assert.ok(key in needs);
+    assert.equal(key in body, false);
+  }
+});
+
+test('legacy profiles without structured fields keep their note-based answers', () => {
+  const household = h();
+  assert.equal(household.structured, false);
+  assert.equal(household.mobility, null);
+  const patch = familyPatch({ ...household, wheelchairEntrance: 'unknown' }, family);
+  assert.equal(patch.needs.mobility, null);
+  assert.equal(patch.needs.step_free_access, null);
+});
+
+test('provisional placement is not presented as a confirmed recommendation', () => {
+  const list = [shelter('A', true, true)].map(shelterFromApi);
+  const provisional = recommendationFromPlan(plan('A', [], { placement_status: 'provisional' }), h(), list);
+  assert.equal(provisional.status, 'unverified');
+  assert.equal(provisional.placement, 'provisional');
+  const confirmed = recommendationFromPlan(plan('A', [], { placement_status: 'confirmed' }), h(), list);
+  assert.equal(confirmed.status, 'recommended');
+  assert.equal(confirmed.placement, 'confirmed');
+  const legacy = recommendationFromPlan(plan('A'), h(), list);
+  assert.equal(legacy.status, 'unverified');
+  assert.equal(legacy.placement, null);
+  const explicitNull = recommendationFromPlan(plan('A', [], { placement_status: null }), h(), list);
+  assert.equal(explicitNull.status, 'unverified');
+  assert.equal(explicitNull.placement, null);
+  const intervention = recommendationFromPlan(plan('A', [], { placement_status: 'requires_intervention' }), h(), list);
+  assert.equal(intervention.status, 'unverified');
+  assert.equal(intervention.placement, 'requires_intervention');
+});
+
+test('unresolved placements never claim a recommendation or a confirmed space', () => {
+  const list = [shelter('A', true, true)].map(shelterFromApi);
+  for (const placement of ['provisional', 'requires_intervention', null] as const) {
+    const rec = recommendationFromPlan(plan('A', [], { placement_status: placement, capacity_reserved: true }), h(), list);
+    assert.equal(rec.status, 'unverified');
+    assert.equal(rec.placement, placement);
+    assert.equal(rec.reserved, true);
+    const described = describePlacement(rec.placement, rec.reserved, false);
+    assert.match(described.label, /not confirmed|requires intervention/i);
+    assert.match(described.space, /not a confirmed reservation|Placement not confirmed/i);
+    assert.doesNotMatch(described.space, /Space counted for you/i);
+  }
+  const confirmed = recommendationFromPlan(plan('A', [], { placement_status: 'confirmed', capacity_reserved: true }), h(), list);
+  const described = describePlacement(confirmed.placement, confirmed.reserved, confirmed.status === 'recommended');
+  assert.equal(confirmed.status, 'recommended');
+  assert.equal(described.tone, 'confirmed');
+  assert.match(described.space, /Space counted for you/);
+});
+
+test('a confirmed placement that still has a warning is not presented as a confirmed fit', () => {
+  const alert = { code: 'shelter_needs_mismatch', severity: 'critical' as const, message: 'Support is not confirmed.' };
+  const rec = recommendationFromPlan(plan('A', [alert], { placement_status: 'confirmed', capacity_reserved: true }), h(), [shelter('A', true, true)].map(shelterFromApi));
+  assert.equal(rec.status, 'unverified');
+  assert.equal(rec.placement, 'confirmed');
+  const described = describePlacement(rec.placement, rec.reserved, false);
+  assert.equal(described.tone, 'attention');
+  assert.match(described.label, /fit is not confirmed/i);
+  assert.doesNotMatch(described.space, /Space counted for you/i);
+});
+
+test('optional shelter resource counts stay unknown when omitted and explicit when reported', () => {
+  const withoutCounts = shelterFromApi(shelter('A', true, true));
+  assert.equal(withoutCounts.capabilities.refrigeration.state, 'unknown');
+  assert.equal(withoutCounts.capabilities.poweredEquipment.state, 'unknown');
+  const withCounts = shelterFromApi({
+    ...shelter('A', true, true),
+    capacity: { ...shelter('A', true, true).capacity, refrigerated_spaces: 0, powered_spaces: 4 },
+  });
+  assert.equal(withCounts.capabilities.refrigeration.state, 'not_available');
+  assert.equal(withCounts.capabilities.poweredEquipment.state, 'confirmed');
+});
+
+test('report statuses replace sent bullets and keep failed retries', () => {
+  const reports: ApiReport[] = [
+    {
+      id: 'report-new', family_id: 'fam_1', type: 'need_help', message: 'New help', status: 'acknowledged',
+      client_request_id: 'msg-new', created_at: '2026-11-08T12:00:00Z',
+    },
+    {
+      id: 'report-old', family_id: 'fam_1', type: 'need_help', message: 'Old help', status: 'resolved',
+      client_request_id: 'msg-old', created_at: '2026-11-08T10:00:00Z',
+    },
+  ];
+  const messages = mergeReportMessages([
+    { id: 'msg-old', body: 'Old help', at: 0, state: 'sent', assistanceStatus: 'received' },
+    { id: 'msg-failed', body: 'Retry me', at: localMinute('2026-11-08T11:00:00Z'), state: 'failed' },
+  ], reports);
+  assert.deepEqual(messages.map((message) => [message.id, message.assistanceStatus]),
+    [['msg-old', 'resolved'], ['msg-failed', undefined], ['msg-new', 'acknowledged']]);
+  // A sent bubble with no matching server report is stale after a fresh GET and must disappear.
+  assert.equal(mergeReportMessages([
+    { id: 'msg-gone', body: 'Reset away', at: 0, state: 'sent', assistanceStatus: 'received' },
+  ], reports).some((message) => message.id === 'msg-gone'), false);
+});
+
+test('retrying a failed help message forwards its original client request id', () => {
+  const message = { id: 'msg-retry', body: 'I need help with transport', at: 0, state: 'failed' as const };
+  assert.deepEqual(retryIdentity(message), { body: 'I need help with transport', retryId: 'msg-retry' });
+});
+
 test('the backend plan decides the destination; other shelters are explained', () => {
   const list = [shelter('A', true, true), shelter('B', false, true), shelter('C', true, true, 0, 'full')].map(shelterFromApi);
-  const rec = recommendationFromPlan(plan('A', [], { reason: 'Has space for your whole household and matches your listed shelter needs.', instructions: ['Travel to Shelter A if local officials say it is safe to do so.'] }), h(), list);
+  const rec = recommendationFromPlan(plan('A', [], { placement_status: 'confirmed', reason: 'Has space for your whole household and matches your listed shelter needs.', instructions: ['Travel to Shelter A if local officials say it is safe to do so.'] }), h(), list);
   assert.equal(rec.status, 'recommended');
   assert.equal(rec.destination?.shelter.id, 'A');
   assert.equal(rec.reserved, true);
@@ -92,7 +252,7 @@ test('the plan reason, instructions and alert messages are preserved as guidance
 
 test('an overflow warning makes an otherwise fitting assignment unverified', () => {
   const alert = { code: 'shelter_capacity_overflow', severity: 'warning' as const, message: 'Shelter A has no reported free capacity.' };
-  const rec = recommendationFromPlan(plan('A', [alert], { reason: 'Assigned despite its reported capacity limit.' }), h(), [shelter('A', true, true)].map(shelterFromApi));
+  const rec = recommendationFromPlan(plan('A', [alert], { placement_status: 'confirmed', reason: 'Assigned despite its reported capacity limit.' }), h(), [shelter('A', true, true)].map(shelterFromApi));
   assert.equal(rec.status, 'unverified');
   assert.equal(rec.destination?.shelter.id, 'A');
   assert.deepEqual(rec.destination?.blockers, []);
@@ -126,7 +286,7 @@ test('a recommended plan with no shelter object is still treated as no destinati
 });
 
 test('a plan-only open shelter keeps availability unknown instead of reporting full', () => {
-  const rec = recommendationFromPlan(plan('Z'), h(), [shelter('A', true, true)].map(shelterFromApi));
+  const rec = recommendationFromPlan(plan('Z', [], { placement_status: 'confirmed' }), h(), [shelter('A', true, true)].map(shelterFromApi));
   assert.equal(rec.status, 'recommended');
   assert.equal(rec.destination?.shelter.id, 'Z');
   assert.equal(rec.destination?.shelter.spaces, null);
@@ -149,8 +309,8 @@ test('a plan-only full shelter still reports zero spaces and can show timing', (
 
 test('describeChange explains a new destination and new unknowns', () => {
   const list = [shelter('A', true, true), shelter('D', true, true)].map(shelterFromApi);
-  const before = recommendationFromPlan(plan('A'), h(), list);
-  const after = recommendationFromPlan(plan('D'), { ...h(), poweredEquipment: 'unknown' }, list);
+  const before = recommendationFromPlan(plan('A', [], { placement_status: 'confirmed' }), h(), list);
+  const after = recommendationFromPlan(plan('D', [], { placement_status: 'confirmed' }), { ...h(), poweredEquipment: 'unknown' }, list);
   const lines = describeChange(before, after);
   assert.ok(lines.some((l) => l.includes('changed from Shelter A to Shelter D')));
   assert.ok(lines.some((l) => l.startsWith('Not yet known')));
@@ -159,8 +319,8 @@ test('describeChange explains a new destination and new unknowns', () => {
 
 test('describeChange keeps calling a warned shelter the assigned shelter', () => {
   const list = [shelter('A', true, true)].map(shelterFromApi);
-  const before = recommendationFromPlan(plan('A'), h(), list);
-  const after = recommendationFromPlan(plan('A', [{ code: 'shelter_needs_mismatch', severity: 'critical', message: 'Needs warning' }]), h(), list);
+  const before = recommendationFromPlan(plan('A', [], { placement_status: 'confirmed' }), h(), list);
+  const after = recommendationFromPlan(plan('A', [{ code: 'shelter_needs_mismatch', severity: 'critical', message: 'Needs warning' }], { placement_status: 'confirmed' }), h(), list);
   const lines = describeChange(before, after);
   assert.ok(lines.some((l) => l.includes('Shelter A is still your assigned shelter')));
   assert.ok(!lines.some((l) => /possible option|did not select|not chosen/i.test(l)));

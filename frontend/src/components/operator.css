@@ -1,0 +1,143 @@
+/* Operator-only additions for issues #02, #08, #10, #12, #14 and #19.
+   Scoped under the existing .hx root so the shared dark-navy tokens in
+   styles.css stay the single source of colour and spacing. */
+
+.hx-evac .hx-side { container-type: inline-size; container-name: evacside; }
+
+/* ---------- selection and plan identity ---------- */
+.hx-evac .hx-plan-banner {
+  display: grid; gap: 4px; margin: 10px 0 6px; padding: 9px 10px;
+  border-radius: var(--r-sm); border: 1px solid var(--line-soft); background: var(--surface-2);
+}
+.hx-evac .hx-plan-banner .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.hx-evac .hx-plan-banner p { font-size: 12px; color: var(--muted); line-height: 1.4; }
+
+.hx-evac .hx-compare .hx-sel {
+  display: block; margin-top: 1px; font-size: 9px; font-weight: 700;
+  letter-spacing: 0.05em; text-transform: uppercase; color: var(--primary);
+}
+
+/* ---------- comparison table: no clipped change column ---------- */
+.hx-evac .hx-compare { table-layout: fixed; width: 100%; }
+.hx-evac .hx-compare th,
+.hx-evac .hx-compare td {
+  padding: 8px 6px; white-space: normal; overflow-wrap: anywhere; word-break: normal;
+}
+.hx-evac .hx-compare thead th { font-size: 11px; line-height: 1.2; }
+.hx-evac .hx-compare th[scope='row'] { width: 40%; min-width: 0; font-size: 12px; line-height: 1.3; }
+.hx-evac .hx-compare .c-naive,
+.hx-evac .hx-compare .c-personalized { width: 18%; }
+.hx-evac .hx-compare thead th:last-child,
+.hx-evac .hx-compare tbody td:last-child { width: 24%; }
+.hx-evac .hx-compare td.num { text-align: right; }
+
+/* ---------- headline deltas above the detailed breakdown ---------- */
+.hx-evac .hx-evac-deltas {
+  list-style: none; margin: 12px 0 4px; padding: 0;
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(108px, 1fr)); gap: 8px;
+}
+.hx-evac .hx-evac-deltas li {
+  display: grid; gap: 1px; padding: 8px 9px; border-radius: var(--r-sm);
+  background: var(--surface-2); border: 1px solid var(--line-soft);
+  border-left: 3px solid var(--line);
+}
+.hx-evac .hx-evac-deltas li.is-good { border-left-color: var(--green); }
+.hx-evac .hx-evac-deltas li.is-bad { border-left-color: var(--red); }
+.hx-evac .hx-evac-deltas li.is-neutral { border-left-color: var(--primary); }
+.hx-evac .hx-evac-deltas .lbl { font-size: 11px; line-height: 1.25; color: var(--muted); }
+.hx-evac .hx-evac-deltas .val { font-size: 17px; font-weight: 700; line-height: 1.15; }
+.hx-evac .hx-evac-deltas .sub { font-size: 11px; color: var(--muted); line-height: 1.25; }
+
+/* ---------- household inspector ---------- */
+.hx-evac .hx-household-pick { display: grid; gap: 5px; margin-top: 14px; }
+.hx-evac .hx-household-pick label { font-size: 12px; font-weight: 600; }
+.hx-evac .hx-household-detail {
+  display: grid; gap: 5px; margin-top: 7px; padding: 9px 10px;
+  border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2);
+}
+.hx-evac .hx-household-detail .r1 { display: flex; justify-content: space-between; gap: 8px; }
+.hx-evac .hx-household-detail .needs { display: flex; flex-wrap: wrap; gap: 4px; }
+
+/* ---------- allocation draft (#08) ---------- */
+.hx-evac .hx-draft {
+  display: grid; gap: 9px; margin: 12px 0; padding: 12px 13px;
+  border: 1px solid var(--line); border-radius: var(--r); background: var(--surface-2);
+}
+.hx-evac .hx-draft-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.hx-evac .hx-draft-summary { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--muted); }
+.hx-evac .hx-draft-summary b { color: var(--text); }
+.hx-evac .hx-draft-warn {
+  padding: 7px 9px; border-radius: var(--r-sm); font-size: 12px;
+  color: var(--amber); background: var(--amber-soft); border: 1px solid rgb(241 171 69 / 30%);
+}
+.hx-evac .hx-move-list {
+  list-style: none; margin: 0; padding: 0; display: grid; gap: 5px;
+  max-height: 210px; overflow-y: auto; overscroll-behavior: contain;
+}
+.hx-evac .hx-move-list li {
+  display: grid; gap: 1px; padding: 5px 8px; border-radius: var(--r-sm);
+  background: var(--bg); font-size: 12px;
+}
+.hx-evac .hx-move-list .who { font-weight: 600; }
+.hx-evac .hx-move-list .route { color: var(--muted); overflow-wrap: anywhere; }
+.hx-evac .hx-draft-actions { justify-content: flex-start; flex-wrap: wrap; }
+.hx-evac .hx-publish-confirm {
+  display: grid; gap: 8px; padding: 10px; border-radius: var(--r-sm);
+  border: 1px solid rgb(91 156 240 / 35%); background: var(--primary-soft);
+}
+.hx-evac .hx-publish-confirm p { font-size: 12px; line-height: 1.45; }
+.hx-evac .hx-draft-free { display: grid; gap: 6px; margin: 10px 0; }
+.hx-evac .hx-draft-free .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+/* ---------- solver diagnostics (#19) ---------- */
+.hx-evac .hx-diag { margin-top: 12px; border-top: 1px solid var(--line-soft); padding-top: 10px; }
+.hx-evac .hx-diag-toggle { font-size: 12px; }
+.hx-evac .hx-diag-body { display: grid; gap: 10px; margin-top: 9px; }
+.hx-evac .hx-diag-facts {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 12px;
+  margin: 0; font-size: 12px;
+}
+.hx-evac .hx-diag-facts dt { color: var(--muted); }
+.hx-evac .hx-diag-facts dd { margin: 0; overflow-wrap: anywhere; }
+.hx-evac .hx-diag-table th,
+.hx-evac .hx-diag-table td { padding: 6px 8px; white-space: normal; }
+
+/* ---------- tile failure fallback (#10) ---------- */
+.hx-map-tilewarn {
+  position: absolute; left: 12px; bottom: 64px; z-index: 500;
+  max-width: min(330px, calc(100% - 24px)); padding: 7px 10px;
+  border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: var(--glass); color: var(--text); font-size: 12px; line-height: 1.35;
+  backdrop-filter: blur(6px);
+}
+
+/* ---------- direct report focus (#14) ---------- */
+.hx-focus-note {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px; margin-bottom: 12px; padding: 9px 12px; border-radius: var(--r-sm);
+  background: var(--primary-soft); border: 1px solid rgb(91 156 240 / 30%); font-size: 13px;
+}
+.hx-report.is-focused { border-color: var(--primary); box-shadow: 0 0 0 2px var(--primary-soft); }
+.hx-report:target { border-color: var(--primary); }
+
+.hx-needs-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; }
+
+/* Amber notice for provisional plan placements; red stays for intervention. */
+.hx .notice-warn { background: var(--amber-soft); color: var(--amber); border: 1px solid rgb(241 171 69 / 30%); }
+
+/* Families table: shelter link plus placement badge without squashing columns. */
+.hx .hx-plan-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+
+@container evacside (max-width: 360px) {
+  .hx-evac .hx-compare th,
+  .hx-evac .hx-compare td { padding: 7px 4px; font-size: 11px; }
+  .hx-evac .hx-compare th[scope='row'] { width: 38%; }
+  .hx-evac .hx-compare .c-naive,
+  .hx-evac .hx-compare .c-personalized { width: 19%; }
+  .hx-evac .hx-compare thead th:last-child,
+  .hx-evac .hx-compare tbody td:last-child { width: 24%; }
+}
+
+@media (max-width: 640px) {
+  .hx-map-tilewarn { bottom: 54px; }
+}

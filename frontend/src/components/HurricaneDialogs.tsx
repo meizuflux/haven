@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useData } from '../data'
 import type { HurricanePhaseState } from '../lib/hurricane'
 import { errorMessage } from '../lib/ops'
@@ -16,6 +17,7 @@ const STATUS_UNAVAILABLE = 'Hurricane status is unavailable. Refresh the dashboa
 
 export function InitiateHurricaneDialog({ onClose }: { onClose: () => void }) {
   const d = useData()
+  const navigate = useNavigate()
   const phase = useHurricanePhase()
   const canInitiate = phase === 'peace'
   const [name, setName] = useState('Hurricane Delia')
@@ -33,6 +35,9 @@ export function InitiateHurricaneDialog({ onClose }: { onClose: () => void }) {
     try {
       await d.mutate((api, id) => api.initiateHurricane(id, { name: trimmed, category }))
       onClose()
+      // Show the plan that was actually published, not the nearest-shelter
+      // preview the operator may have been looking at before the order.
+      navigate('/evacuation-preview', { state: { issuedAt: Date.now() } })
     } catch (err) {
       setError(errorMessage(err))
       setPending(false)
@@ -40,7 +45,7 @@ export function InitiateHurricaneDialog({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <Modal title="Initiate hurricane" onClose={() => !pending && onClose()}>
+    <Modal title="Issue evacuation order" onClose={() => !pending && onClose()}>
       <form className="hx-form" onSubmit={submit}>
         <div className="hx-row">
           <label className="hx-field">
@@ -54,14 +59,17 @@ export function InitiateHurricaneDialog({ onClose }: { onClose: () => void }) {
             </select>
           </label>
         </div>
-        <p className="muted">Publishes a critical evacuation broadcast and every household's personalized shelter assignment.</p>
+        <p className="muted">
+          This immediately broadcasts a critical evacuation instruction to every household and publishes the
+          personalized shelter assignments. The dashboard switches to the published plan when the order succeeds.
+        </p>
         {phase === 'unavailable' && <p className="notice notice-error" role="alert">{STATUS_UNAVAILABLE}</p>}
-        {phase === 'active' && <p className="notice notice-error" role="alert">A hurricane is already active.</p>}
+        {phase === 'active' && <p className="notice notice-error" role="alert">An evacuation order is already active.</p>}
         {error && <p className="notice notice-error" role="alert">{error}</p>}
         <div className="hx-form-actions">
           <button type="button" className="btn" onClick={onClose} disabled={pending}>Cancel</button>
           <button type="submit" className="btn btn-danger" disabled={pending || !canInitiate}>
-            {pending ? 'Initiating…' : phase === 'unavailable' ? 'Status unavailable' : canInitiate ? 'Initiate' : 'Checking status…'}
+            {pending ? 'Issuing order…' : phase === 'unavailable' ? 'Status unavailable' : canInitiate ? 'Issue order' : 'Checking status…'}
           </button>
         </div>
       </form>
@@ -77,7 +85,7 @@ export function ResetHurricaneDialog({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState<string | null>(null)
 
   async function confirm() {
-    if (!canReset) return setError(phase === 'unavailable' ? STATUS_UNAVAILABLE : 'No hurricane is active.')
+    if (!canReset) return setError(phase === 'unavailable' ? STATUS_UNAVAILABLE : 'No evacuation order is active.')
     setPending(true)
     setError(null)
     try {
@@ -90,16 +98,19 @@ export function ResetHurricaneDialog({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <Modal title="Stop disaster" onClose={() => !pending && onClose()}>
+    <Modal title="End evacuation" onClose={() => !pending && onClose()}>
       <div className="hx-form">
-        <p>This ends the hurricane, removes the demo's evacuation broadcast and its activity, and returns the dashboard to peace. Household profiles and shelters are kept.</p>
+        <p>
+          This ends the evacuation, withdraws the evacuation broadcast and returns both views to the pre-order
+          state. Household profiles, published assignments and shelter records stay on file.
+        </p>
         {phase === 'unavailable' && <p className="notice notice-error" role="alert">{STATUS_UNAVAILABLE}</p>}
-        {phase === 'peace' && <p className="notice notice-error" role="alert">No hurricane is active.</p>}
+        {phase === 'peace' && <p className="notice notice-error" role="alert">No evacuation order is active.</p>}
         {error && <p className="notice notice-error" role="alert">{error}</p>}
         <div className="hx-form-actions">
           <button type="button" className="btn" onClick={onClose} disabled={pending}>Cancel</button>
           <button type="button" className="btn btn-primary" onClick={confirm} disabled={pending || !canReset}>
-            {pending ? 'Stopping…' : phase === 'unavailable' ? 'Status unavailable' : canReset ? 'Stop disaster' : 'Checking status…'}
+            {pending ? 'Ending evacuation…' : phase === 'unavailable' ? 'Status unavailable' : canReset ? 'End evacuation' : 'Checking status…'}
           </button>
         </div>
       </div>

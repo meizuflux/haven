@@ -4,6 +4,7 @@ import React, { useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { type } from '../../constants/theme';
 import type { Step } from '../../resident/checklist';
+import { retryIdentity } from '../../resident/reports';
 import type { Broadcast, Household, Message, OfficialInstruction, Recommendation as Rec, SystemNotice } from '../../resident/types';
 import { Alternatives } from './Alternatives';
 import { HouseholdFit, NeedsFields } from './Household';
@@ -26,16 +27,16 @@ export function PaneTitle({ title, subtitle }: { title: string; subtitle?: strin
   );
 }
 
-export function PlanPane({ rec, household, now, updating, lastChange, instruction, onEditNeeds, onMessage }: {
+export function PlanPane({ rec, household, now, updating, lastChange, instruction, onEditNeeds, onMessage, onAssistance }: {
   rec: Rec; household: Household; now: number; updating: boolean; lastChange: string[]; instruction: OfficialInstruction | null;
-  onEditNeeds?: () => void; onMessage: () => void;
+  onEditNeeds?: () => void; onMessage: () => void; onAssistance?: (kind: 'transport' | 'other') => void;
 }) {
   return (
     <View style={{ gap: 24 }}>
       <PaneTitle title="Your assigned shelter" />
       {instruction && <OfficialInstructionBand instruction={instruction} />}
       <Recommendation rec={rec} household={household} now={now} updating={updating} lastChange={lastChange}
-        onEditNeeds={onEditNeeds} onMessage={onMessage} />
+        onEditNeeds={onEditNeeds} onMessage={onMessage} onAssistance={onAssistance} />
       {!updating && <Journey rec={rec} household={household} />}
       {!updating && <Alternatives rec={rec} household={household} />}
     </View>
@@ -87,7 +88,7 @@ export function MessagesPane({ messages, online, onSend }: { messages: Message[]
   return (
     <View style={{ gap: 20 }}>
       <PaneTitle title="Messages" />
-      <Thread messages={messages} online={online} onRetry={(m) => onSend(m.body, m.id)} />
+      <Thread messages={messages} online={online} onRetry={(m) => { const { body, retryId } = retryIdentity(m); onSend(body, retryId); }} />
     </View>
   );
 }
@@ -148,7 +149,7 @@ export function HouseholdPane({ household, rec, online, editing, onEditing, onSa
           <NeedsFields draft={draft} setDraft={setDraft} />
           {error && <InlineNotice tone="critical" icon="alert-circle" title="Not saved">{error}</InlineNotice>}
           <View style={{ gap: 8 }}>
-            <Action title="Save changes" icon="check" onPress={() => { void save(); }} busy={busy} />
+            <Action testID="resident-household-save" title="Save changes" icon="check" onPress={() => { void save(); }} busy={busy} />
             <LinkButton title="Cancel" tone="neutral" onPress={() => { setError(null); onEditing(false); }} />
           </View>
         </View>

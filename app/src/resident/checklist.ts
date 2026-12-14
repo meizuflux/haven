@@ -20,13 +20,18 @@ export function preparationSteps(h: Household): Step[] {
   const steps: Step[] = [
     { id: 'medication', title: 'Medication and care instructions', detail: 'Enough for several days, plus any instructions you already have from a provider.' },
   ];
-  if (h.wheelchairEntrance === 'yes' || h.wheelchairEntrance === 'unknown') {
+  const mobility = h.structured
+    ? h.mobility === 'wheelchair' || h.mobility === 'assisted' || h.stepFreeAccess !== false
+    : h.wheelchairEntrance === 'yes' || h.wheelchairEntrance === 'unknown';
+  if (mobility) {
     steps.push({ id: 'mobility', title: 'Mobility equipment and chargers', detail: 'Check the wheelchair and everyone fit in the vehicle.' });
   }
-  if (h.poweredEquipment === 'yes' || h.poweredEquipment === 'unknown') {
+  const power = h.structured ? h.equipmentPower !== false : h.poweredEquipment === 'yes' || h.poweredEquipment === 'unknown';
+  if (power) {
     steps.push({ id: 'power', title: 'Chargers and spare batteries for powered equipment' });
   }
-  if (h.pets) steps.push({ id: 'pets', title: 'Pet carrier, food, leash, vaccination records' });
+  const pets = h.structured ? h.petCount !== 0 || h.pets : h.pets;
+  if (pets) steps.push({ id: 'pets', title: 'Pet carrier, food, leash, vaccination records' });
   if (h.children > 0) steps.push({ id: 'children', title: 'Snacks and comfort items for the kids' });
   steps.push(h.vehicle === 'yes'
     ? { id: 'transport', title: 'Fuel or charge the car' }

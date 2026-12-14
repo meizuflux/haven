@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link, NavLink, Outlet } from 'react-router-dom'
 import {
-  Bell, ChevronDown, CloudLightning, FileText, LayoutDashboard, LogOut, Map, Megaphone, PackageSearch, RefreshCw, RotateCcw, Route, Send, Truck, Users, Warehouse,
+  Bell, ChevronDown, CloudLightning, FileText, LayoutDashboard, LogOut, Map, Megaphone, RefreshCw, RotateCcw, Route, Send, Users,
   type LucideIcon,
 } from 'lucide-react'
 import { useAuth } from '../auth'
@@ -9,11 +9,20 @@ import { useData } from '../data'
 import { isDemoMode } from '../demo/mode'
 import { DISASTER_TYPES } from '../lib/constants'
 import { cap, timeAgo } from '../lib/format'
+import { NAV_GROUPS, type NavBadge, type NavIcon } from '../lib/nav'
 import { isOpenHelp } from '../lib/ops'
 import { InitiateHurricaneDialog, ResetHurricaneDialog, useHurricanePhase } from './HurricaneDialogs'
 
-type NavItem = { to: string; label: string; icon: LucideIcon; end?: boolean; count?: number; preview?: boolean }
-type NavGroup = { group?: string; items: NavItem[] }
+const NAV_ICONS: Record<NavIcon, LucideIcon> = {
+  command: LayoutDashboard,
+  alerts: Bell,
+  map: Map,
+  families: Users,
+  compare: Route,
+  broadcasts: Megaphone,
+  reports: FileText,
+}
+
 type HurricaneDialog = { kind: 'initiate' | 'reset'; disasterId: string | null }
 
 export default function Layout() {
@@ -29,24 +38,11 @@ export default function Layout() {
   }, [d.disasterId, dialog])
   const hurricane = d.hurricane?.hurricane
   const helpOpen = d.reports.filter(isOpenHelp).length
-  const nav: NavGroup[] = [
-    { items: [
-      { to: '/', label: 'Command center', icon: LayoutDashboard, end: true },
-      { to: '/alerts', label: 'Alerts', icon: Bell, count: phase === 'active' ? d.alerts?.total : 0 },
-      { to: '/map', label: 'Operations map', icon: Map },
-      { to: '/families', label: 'Families', icon: Users },
-      { to: '/evacuation-preview', label: 'Evacuation preview', icon: Route },
-    ] },
-    { group: 'Communications', items: [
-      { to: '/comms/broadcasts', label: 'Broadcasts', icon: Megaphone },
-      { to: '/comms/reports', label: 'Family reports', icon: FileText, count: helpOpen },
-    ] },
-    { group: 'Logistics', items: [
-      { to: '/logistics/needs', label: 'Needs', icon: PackageSearch, preview: true },
-      { to: '/logistics/dispatch', label: 'Dispatch', icon: Truck, preview: true },
-      { to: '/logistics/inventory', label: 'Inventory', icon: Warehouse, preview: true },
-    ] },
-  ]
+  const badgeCount = (badge: NavBadge | undefined): number => {
+    if (badge === 'alerts') return (phase === 'active' ? d.alerts?.total : 0) ?? 0
+    if (badge === 'help') return helpOpen
+    return 0
+  }
   const errs = Object.entries(d.errors).filter(([, v]) => v)
   const role = user?.role ?? 'operator'
 
@@ -58,17 +54,20 @@ export default function Layout() {
           <div><b>Haven</b><span>Operations</span></div>
         </Link>
         <nav className="hx-nav" aria-label="Main">
-          {nav.map((g, i) => (
-            <div key={i} style={{ display: 'contents' }}>
-              {g.group && <div className="hx-nav-group">{g.group}</div>}
-              {g.items.map(({ to, label, icon: Icon, end, count = 0, preview }) => (
-                <NavLink key={to} to={to} end={end} className={({ isActive }) => (isActive ? 'active' : '')}>
-                  <Icon size={17} aria-hidden="true" />
-                  <span className="label">{label}</span>
-                  {preview && <span className="preview">Preview</span>}
-                  {count > 0 && <span className="count" aria-label={`${count} open`}>{count}</span>}
-                </NavLink>
-              ))}
+          {NAV_GROUPS.map((group) => (
+            <div className="hx-nav-section" key={group.label}>
+              <div className="hx-nav-group">{group.label}</div>
+              {group.items.map(({ to, label, icon, end, badge }) => {
+                const Icon = NAV_ICONS[icon]
+                const count = badgeCount(badge)
+                return (
+                  <NavLink key={to} to={to} end={end} className={({ isActive }) => (isActive ? 'active' : '')}>
+                    <Icon size={17} aria-hidden="true" />
+                    <span className="label">{label}</span>
+                    {count > 0 && <span className="count" aria-label={`${count} open`}>{count}</span>}
+                  </NavLink>
+                )
+              })}
             </div>
           ))}
         </nav>
@@ -77,9 +76,7 @@ export default function Layout() {
             <span className="avatar" aria-hidden="true">{role.slice(0, 2).toUpperCase()}</span>
             <div><b>{isDemoMode ? 'Demo operator' : cap(role)}</b>{isDemoMode ? 'Anonymous demo' : 'Signed in'}</div>
           </div>
-          <button className="btn btn-sm btn-block" onClick={logout}>
-            {isDemoMode ? <><RotateCcw size={13} /> Reset demo</> : <><LogOut size={13} /> Sign out</>}
-          </button>
+          {!isDemoMode && <button className="btn btn-sm btn-block" onClick={logout}><LogOut size={13} /> Sign out</button>}
         </div>
       </aside>
 
@@ -106,9 +103,11 @@ export default function Layout() {
             </span>
           )}
           <span className="spacer" />
-          <button className="hx-sync" onClick={() => d.refresh()} title="Refresh now"><RefreshCw size={13} /> Synced {d.lastSync ? timeAgo(d.lastSync) : '…'}</button>
-          {phase === 'peace' && <button className="btn btn-danger" onClick={() => setDialog({ kind: 'initiate', disasterId: d.disasterId })}><CloudLightning size={14} /> Initiate hurricane</button>}
-          {phase === 'active' && <button className="btn" onClick={() => setDialog({ kind: 'reset', disasterId: d.disasterId })}><RotateCcw size={14} /> Stop disaster</button>}
+          <button className="hx-sync" onClick={() => d.refresh()} title="Refresh now" aria-label="Refresh now">
+            <RefreshCw size={13} /><span className="hx-sync-label">Synced {d.lastSync ? timeAgo(d.lastSync) : '…'}</span>
+          </button>
+          {phase === 'peace' && <button className="btn btn-danger" aria-label="Issue evacuation order" onClick={() => setDialog({ kind: 'initiate', disasterId: d.disasterId })}><CloudLightning size={14} /> Issue evacuation order</button>}
+          {phase === 'active' && <button className="btn" aria-label="End evacuation" onClick={() => setDialog({ kind: 'reset', disasterId: d.disasterId })}><RotateCcw size={14} /> End evacuation</button>}
           <Link className="btn btn-primary" to="/comms/broadcasts"><Send size={14} /> Send broadcast</Link>
         </header>
         {errs.length > 0 ? (
