@@ -30,9 +30,12 @@ from haven.allocation_policy import (
     compatibility_mismatches,
     distance,
     household_size,
+    placement_outcomes,
+    resource_deficits,
 )
 from haven.demo_data import DEMO_DISASTER_ID, DEMO_LOCATIONS, demo_shelter_snapshots
 from haven.demo_households import generate_households
+from haven.naive_allocation import allocate_nearest
 from haven.rows import (
     ALLOCATION_FAMILY_COLUMNS,
     ALLOCATION_SHELTER_COLUMNS,
@@ -144,6 +147,7 @@ def analyze(families, shelters, assigned, previous=None):
     unmet: Counter[str] = Counter()
     loads: Counter[str] = Counter()
     rows = []
+    outcomes = placement_outcomes(families, shelters, assigned)
     trips: dict[str, list[float]] = {
         key: [] for key in ("all", "car", "no_car", "clinical", "pets")
     }
@@ -234,6 +238,17 @@ def analyze(families, shelters, assigned, previous=None):
         "households": len(families),
         "people": sum(household_size(f) for f in families),
         "unassigned_households": unassigned,
+        "placement_outcomes": dict(
+            sorted(Counter(outcome["placement_status"] for outcome in outcomes.values()).items())
+        ),
+        "placement_reasons": dict(
+            sorted(
+                Counter(
+                    reason for outcome in outcomes.values() for reason in outcome["reasons"]
+                ).items()
+            )
+        ),
+        "resource_deficits": resource_deficits(families, shelters, assigned),
         "unmet_households": unmet_households,
         "unavoidable_unmet_households": unavoidable_unmet,
         "invalid_destination_households": invalid_destinations,
@@ -254,8 +269,22 @@ def analyze(families, shelters, assigned, previous=None):
     return metrics, rows
 
 
-def run_case(families, shelters, previous, profile, seconds, *, repeat=False):
+def search_conclusion(status: str) -> str:
+    """Translate a solver status without claiming unproved optimality."""
+    if status == "OPTIMAL":
+        return "proven_optimal"
+    if status == "FEASIBLE":
+        return "feasible_not_proven"
+    if status in {"TIME_LIMIT", "UNKNOWN"}:
+        return "timed_out_or_unknown"
+    if status in {"EMPTY", "NO_DESTINATION"}:
+        return "no_search"
+    return "unproven"
+
+
+def run_case(families, shelters, previous, profile, seconds, *, repeat=False, stable=False):
     diagnostics = AllocationDiagnostics()
+    solve_started = time.monotonic()
     assigned, _ = allocate_disaster(
         families,
         shelters,
@@ -263,17 +292,39 @@ def run_case(families, shelters, previous, profile, seconds, *, repeat=False):
         priority_profile=profile,
         max_solve_seconds=seconds,
         diagnostics=diagnostics,
+        stable=stable,
     )
+    solve_seconds = time.monotonic() - solve_started
     metrics, rows = analyze(families, shelters, assigned, previous)
-    evidence = {"metrics": metrics, "search": asdict(diagnostics)}
+    nearest_started = time.monotonic()
+    nearest = allocate_nearest(families, shelters)
+    nearest_metrics, _ = analyze(families, shelters, nearest, {})
+    nearest_seconds = time.monotonic() - nearest_started
+    search = asdict(diagnostics)
+    search["conclusion"] = search_conclusion(diagnostics.status)
+    evidence = {
+        "metrics": metrics,
+        "nearest_metrics": nearest_metrics,
+        "search": search,
+        "runtime_seconds": round(solve_seconds, 6),
+        "nearest_runtime_seconds": round(nearest_seconds, 6),
+        "stable": stable,
+    }
     if repeat:
         prior = {key: value["id"] if value else None for key, value in assigned.items()}
+        repeat_started = time.monotonic()
         again, _ = allocate_disaster(
-            families, shelters, prior, priority_profile=profile, max_solve_seconds=seconds
+            families,
+            shelters,
+            prior,
+            priority_profile=profile,
+            max_solve_seconds=seconds,
+            stable=True,
         )
         evidence["repeat_moved_households"] = sum(
             prior[key] != (value["id"] if value else None) for key, value in again.items()
         )
+        evidence["repeat_runtime_seconds"] = round(time.monotonic() - repeat_started, 6)
     return evidence, rows
 
 
@@ -296,6 +347,7 @@ def recommend(cases):
                     "full_open_shelters",
                 )
             )
+            and not case["metrics"]["placement_outcomes"].get("requires_intervention", 0)
             for case in base
         ):
             acceptable.append(
@@ -313,17 +365,25 @@ def recommend(cases):
     }
 
 
+def _deficits(metrics) -> str:
+    if "resource_deficits" not in metrics:
+        return "not modeled"
+    data = metrics.get("resource_deficits") or {}
+    shown = ", ".join(f"{key}={value}" for key, value in data.items() if value)
+    return shown or "0"
+
+
 def render_report(report):
     lines = [
         "# Allocation experiments",
         "",
         f"Input: {report['input']}",
         "",
-        "All profiles protect required needs before capacity, utilization, supplies, and travel.",
+        "All profiles protect required needs before people and resource capacity, utilization, supplies, and travel.",
         "Search status OPTIMAL proves that profile's objective; FEASIBLE/TIME_LIMIT/UNKNOWN does not.",
         "",
-        "| Scenario | Seed | Profile | Unassigned | Unmet | Overflow | Empty/full sites | Utilization range | No-car mean/p95 km | All mean km | Search |",
-        "| --- | --- | --- | ---: | ---: | ---: | --- | --- | --- | ---: | --- |",
+        "| Scenario | Seed | Profile | Unassigned | Unmet | Overflow | Resource deficits | Empty/full sites | Utilization range | No-car mean/p95 km | All mean km | Search (runtime) |",
+        "| --- | --- | --- | ---: | ---: | ---: | --- | --- | --- | --- | ---: | --- |",
     ]
     for case in report["cases"]:
         m = case["metrics"]
@@ -333,17 +393,93 @@ def render_report(report):
             if m["min_utilization"] is None
             else f"{m['min_utilization']:.0%}–{m['max_utilization']:.0%}"
         )
+        search = case["search"]
+        runtime = case.get("runtime_seconds")
         lines.append(
             f"| {case['scenario']} | {case['seed']} | {case['profile']} | "
             f"{m['unassigned_households']} | {m['unmet_households']} | {m['physical_overflow_people']} | "
+            f"{_deficits(m)} | "
             f"{m['empty_open_shelters']}/{m['full_open_shelters']} | {utilization} | "
-            f"{no_car['mean_km']}/{no_car['p95_km']} | {all_trip['mean_km']} | {case['search']['status']} |"
+            f"{no_car['mean_km']}/{no_car['p95_km']} | {all_trip['mean_km']} | "
+            f"{search['status']} ({search.get('conclusion', 'unproven')}, "
+            f"{'n/a' if runtime is None else f'{runtime:.2f}s'}) |"
         )
     recommendation = report.get("recommendation", {})
+    focus = recommendation.get("profile") or "headroom"
     lines += [
         "",
         f"Suggested profile: **{recommendation.get('profile') or 'none passes every base gate'}**.",
         recommendation.get("scope", ""),
+        "",
+        f"## Revised `{focus}` policy versus nearest shelter (identical inputs)",
+        "",
+        "| Scenario | Seed | Nearest unmet/unassigned/overflow | Policy unmet/unassigned/overflow | Nearest mean/p95 km | Policy mean/p95 km |",
+        "| --- | ---: | --- | --- | --- | --- |",
+    ]
+    for case in report["cases"]:
+        if case["profile"] != focus:
+            continue
+        nearest, policy = case["nearest_metrics"], case["metrics"]
+        lines.append(
+            f"| {case['scenario']} | {case['seed']} | "
+            f"{nearest['unmet_households']}/{nearest['unassigned_households']}/"
+            f"{nearest['physical_overflow_people']} | "
+            f"{policy['unmet_households']}/{policy['unassigned_households']}/"
+            f"{policy['physical_overflow_people']} | "
+            f"{nearest['travel']['all']['mean_km']}/{nearest['travel']['all']['p95_km']} | "
+            f"{policy['travel']['all']['mean_km']}/{policy['travel']['all']['p95_km']} |"
+        )
+    baseline_cases = [
+        case for case in report["cases"] if case.get("baseline") and case["profile"] == focus
+    ]
+    if baseline_cases:
+        lines += [
+            "",
+            "## Original revision 33bca099 versus revised policy (same structured inputs)",
+            "",
+            "| Scenario | Seed | Original unmet/unassigned/overflow | Revised unmet/unassigned/overflow | Original deficits | Revised deficits | Original mean/p95 km | Revised mean/p95 km |",
+            "| --- | ---: | --- | --- | --- | --- | --- | --- |",
+        ]
+        for case in baseline_cases:
+            before, after = case["baseline"]["metrics"], case["metrics"]
+            lines.append(
+                f"| {case['scenario']} | {case['seed']} | "
+                f"{before['unmet_households']}/{before['unassigned_households']}/"
+                f"{before['physical_overflow_people']} | "
+                f"{after['unmet_households']}/{after['unassigned_households']}/"
+                f"{after['physical_overflow_people']} | "
+                f"{_deficits(before)} | {_deficits(after)} | "
+                f"{before['travel']['all']['mean_km']}/{before['travel']['all']['p95_km']} | "
+                f"{after['travel']['all']['mean_km']}/{after['travel']['all']['p95_km']} |"
+            )
+    diagnostics_cases = [
+        case for case in report["cases"] if case["scenario"] == "base" and case["profile"] == focus
+    ]
+    if diagnostics_cases:
+        case = diagnostics_cases[0]
+        search = case["search"]
+        lines += [
+            "",
+            f"## Search diagnostics: {focus}, {case['scenario']}, seed {case['seed']}",
+            "",
+            f"Profile `{search.get('profile') or focus}`, status `{search['status']}`, "
+            f"conclusion `{search.get('conclusion', 'unproven')}`, "
+            f"elapsed {search['elapsed_seconds']:.3f}s.",
+            "",
+            "| Objective | Status | Value | Bound | Seconds |",
+            "| --- | --- | ---: | ---: | ---: |",
+        ]
+        for stage in search.get("stages", []):
+            lines.append(
+                f"| {stage['objective']} | {stage['status']} | "
+                f"{'—' if stage.get('value') is None else stage['value']} | "
+                f"{'—' if stage.get('bound') is None else stage['bound']} | "
+                f"{stage.get('seconds', 0.0):.3f} |"
+            )
+        lines.append(
+            "Stage values are the solver's reported objective values, not independent outcome checks."
+        )
+    lines += [
         "",
         "## Per-site base results",
         "",
@@ -369,9 +505,12 @@ def render_report(report):
         "## Interpretation",
         "",
         "- Zero unmet needs means every assigned household matches the current broad capability flags; specific treatments and inventory are not verified.",
+        "- Resource demand uses explicit structured counts only. Unknown counts are provisional and are never converted into deficits or confirmed placements.",
+        "- Quantified resource overbooking and people overflow require intervention; unresolved placements never count as confirmed.",
         "- Missing medical support and closed-site scenarios expose infrastructure gaps. Priority changes cannot create missing capabilities or destinations.",
         "- Travel is straight-line distance. Balance can increase travel and exposure to limited supply labels; compare those columns before choosing a profile.",
-        "- assignments.csv contains every per-household result; report.json includes per-site loads, unmet requirements, repeat moves, and solver bounds.",
+        "- `stable=True` keeps previous destinations ahead of utilization, supply and travel preferences, after requirements and capacity.",
+        "- assignments.csv contains every per-household result; report.json includes per-site loads, unmet requirements, resource deficits, repeat moves, and full solver stages.",
         "",
     ]
     return "\n".join(lines)
@@ -394,7 +533,22 @@ def main(argv=None):
     parser.add_argument(
         "--repeat",
         action="store_true",
-        help="Measure repeat-run assignment changes in the base scenario",
+        help="Measure stable repeat-run assignment changes in the base scenario",
+    )
+    parser.add_argument(
+        "--stable",
+        action="store_true",
+        help="Prefer retention after requirements and capacity in every case",
+    )
+    parser.add_argument(
+        "--fixture",
+        type=Path,
+        help="JSON cases with explicit families, shelters and prior assignments",
+    )
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        help="Baseline results JSON from analysis/baseline_replay.py to compare",
     )
     parser.add_argument("--output", type=Path, default=Path(".runtime/allocation-analysis/latest"))
     args = parser.parse_args(argv)
@@ -409,15 +563,51 @@ def main(argv=None):
         seeds = [int(value) for value in args.seeds.split(",")]
     except ValueError:
         parser.error("--seeds must contain integers")
-    inputs = (
-        [("database", *database_inputs(args.database, args.disaster_id))]
-        if args.database
-        else [(seed, *demo_inputs(seed), {}) for seed in seeds]
-    )
+    fixture_hash = None
+    if args.fixture:
+        payload = json.loads(args.fixture.read_text())
+        fixture_cases = payload.get("cases") if isinstance(payload, dict) else payload
+        if not isinstance(fixture_cases, list) or not fixture_cases:
+            parser.error("--fixture must contain a non-empty list of cases")
+        inputs = [
+            (
+                case["seed"],
+                case["scenario"],
+                case["families"],
+                case["shelters"],
+                case.get("previous") or {},
+            )
+            for case in fixture_cases
+        ]
+        fixture_hash = hashlib.sha256(args.fixture.read_bytes()).hexdigest()
+    elif args.database:
+        inputs = None
+    else:
+        inputs = [
+            (
+                seed,
+                scenario,
+                families,
+                scenario_shelters(shelters, scenario),
+                previous,
+            )
+            for seed, families, shelters, previous in (
+                (seed, *demo_inputs(seed), {}) for seed in seeds
+            )
+            for scenario in scenarios
+        ]
     report = {
-        "input": str(args.database.resolve()) if args.database else "synthetic demo fixture",
+        "input": (
+            str(args.database.resolve())
+            if args.database
+            else f"structured fixture {args.fixture.resolve()}"
+            if args.fixture
+            else "synthetic demo fixture"
+        ),
         "created_at": datetime.now(UTC).isoformat(),
         "seconds_per_case": args.seconds,
+        "stable": args.stable,
+        "fixture_sha256": fixture_hash,
         "allocator_sha256": hashlib.sha256(
             Path(__file__).with_name("allocation_policy.py").read_bytes()
         ).hexdigest(),
@@ -427,64 +617,86 @@ def main(argv=None):
         "cases": [],
     }
     all_rows = []
-    for seed, families, shelters, previous in inputs:
+    if inputs is None:
+        seed, families, shelters, previous = (
+            "database",
+            *database_inputs(args.database, args.disaster_id),
+        )
         if not families:
             parser.error("No households were found; refusing to report an empty run as success")
-        if args.database:
-            by_id = {site["id"]: site for site in shelters}
-            stored = {family["id"]: by_id.get(previous.get(family["id"])) for family in families}
-            metrics, rows = analyze(families, shelters, stored, previous)
-            report["cases"].append(
-                {
-                    "seed": seed,
-                    "scenario": "stored",
-                    "profile": "stored",
-                    "metrics": metrics,
-                    "search": {"status": "STORED"},
-                }
+        by_id = {site["id"]: site for site in shelters}
+        stored = {family["id"]: by_id.get(previous.get(family["id"])) for family in families}
+        metrics, rows = analyze(families, shelters, stored, previous)
+        report["cases"].append(
+            {
+                "seed": seed,
+                "scenario": "stored",
+                "profile": "stored",
+                "metrics": metrics,
+                "search": {"status": "STORED", "conclusion": "stored_only"},
+            }
+        )
+        all_rows.extend(
+            {"seed": seed, "scenario": "stored", "profile": "stored", **row} for row in rows
+        )
+        inputs = []
+    for seed, scenario, families, shelters, previous in inputs:
+        if not families:
+            parser.error("No households were found; refusing to report an empty run as success")
+        for profile in profiles:
+            start = time.monotonic()
+            evidence, rows = run_case(
+                families,
+                shelters,
+                previous,
+                profile,
+                args.seconds,
+                repeat=args.repeat and scenario == "base",
+                stable=args.stable,
             )
+            case = {
+                "seed": seed,
+                "scenario": scenario,
+                "profile": profile,
+                **evidence,
+                "input_sha256": hashlib.sha256(
+                    json.dumps(
+                        {
+                            "families": families,
+                            "shelters": shelters,
+                            "previous": previous,
+                        },
+                        sort_keys=True,
+                    ).encode()
+                ).hexdigest(),
+            }
+            report["cases"].append(case)
             all_rows.extend(
-                {"seed": seed, "scenario": "stored", "profile": "stored", **row} for row in rows
+                {"seed": seed, "scenario": scenario, "profile": profile, **row} for row in rows
             )
-        for scenario in scenarios:
-            for profile in profiles:
-                start = time.monotonic()
-                evidence, rows = run_case(
-                    families,
-                    scenario_shelters(shelters, scenario),
-                    previous,
-                    profile,
-                    args.seconds,
-                    repeat=args.repeat and scenario == "base",
-                )
-                case = {
-                    "seed": seed,
-                    "scenario": scenario,
-                    "profile": profile,
-                    **evidence,
-                    "input_sha256": hashlib.sha256(
-                        json.dumps(
-                            {
-                                "families": families,
-                                "shelters": scenario_shelters(shelters, scenario),
-                                "previous": previous,
-                            },
-                            sort_keys=True,
-                        ).encode()
-                    ).hexdigest(),
-                }
-                report["cases"].append(case)
-                all_rows.extend(
-                    {"seed": seed, "scenario": scenario, "profile": profile, **row} for row in rows
-                )
-                m = evidence["metrics"]
-                print(
-                    f"{seed}/{scenario}/{profile}: unassigned={m['unassigned_households']} "
-                    f"unmet={m['unmet_households']} overflow={m['physical_overflow_people']} "
-                    f"empty/full={m['empty_open_shelters']}/{m['full_open_shelters']} "
-                    f"status={evidence['search']['status']} seconds={time.monotonic() - start:.2f}",
-                    flush=True,
-                )
+            m = evidence["metrics"]
+            print(
+                f"{seed}/{scenario}/{profile}: unassigned={m['unassigned_households']} "
+                f"unmet={m['unmet_households']} overflow={m['physical_overflow_people']} "
+                f"deficits={_deficits(m)} "
+                f"outcomes={m['placement_outcomes']} "
+                f"status={evidence['search']['status']} seconds={time.monotonic() - start:.2f}",
+                flush=True,
+            )
+    if args.baseline:
+        payload = json.loads(args.baseline.read_text())
+        baseline_cases = payload.get("cases") if isinstance(payload, dict) else payload
+        by_key = {
+            (case["seed"], case["scenario"], case["profile"]): case for case in baseline_cases or []
+        }
+        matched = 0
+        for case in report["cases"]:
+            before = by_key.get((case["seed"], case["scenario"], case["profile"]))
+            if before is not None:
+                case["baseline"] = before
+                matched += 1
+        report["baseline_input"] = str(args.baseline.resolve())
+        report["baseline_matched_cases"] = matched
     report["recommendation"] = recommend(report["cases"])
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "report.json").write_text(json.dumps(report, indent=2) + "\n")

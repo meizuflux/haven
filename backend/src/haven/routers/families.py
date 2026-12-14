@@ -1,7 +1,7 @@
 """Family profile creation, ownership checks, and nested merge updates."""
 
 import json
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast
 from uuid import uuid4
 
 import apsw
@@ -9,7 +9,7 @@ import msgspec
 from litestar import Request, Router, get, patch, post
 from litestar.params import FromPath, FromQuery, JSONBody, QueryParameter
 
-from haven.allocation import recompute_disasters
+from haven.allocation import planning_active, recompute_after_edit
 from haven.api_common import error, require_disaster, require_family
 from haven.auth import (
     authenticated_guard,
@@ -27,6 +27,10 @@ Count = Annotated[int, msgspec.Meta(ge=0)]
 Latitude = Annotated[float, msgspec.Meta(ge=-90, le=90)]
 Longitude = Annotated[float, msgspec.Meta(ge=-180, le=180)]
 Identifier = Annotated[str, msgspec.Meta(min_length=1)]
+# Litestar converts request models with non-strict msgspec rules, which accept
+# 0/1 for ``bool``. Literal booleans keep the structured yes/no/unknown fields
+# strict without changing legacy boolean fields.
+StrictBool = Literal[True, False]
 
 
 class Location(msgspec.Struct, forbid_unknown_fields=True):
@@ -45,6 +49,12 @@ class Needs(msgspec.Struct, forbid_unknown_fields=True):
     medical_notes: str | None = None
     accessibility_notes: str | None = None
     other_special_care: str | None = None
+    mobility: Literal["independent", "assisted", "wheelchair"] | None = None
+    step_free_access: StrictBool | None = None
+    equipment_power: StrictBool | None = None
+    refrigeration: StrictBool | None = None
+    pickup_required: StrictBool | None = None
+    pet_count: Count | None = None
 
 
 class NeedsPatch(msgspec.Struct, forbid_unknown_fields=True):
@@ -53,6 +63,14 @@ class NeedsPatch(msgspec.Struct, forbid_unknown_fields=True):
     medical_notes: str | None | msgspec.UnsetType = msgspec.UNSET
     accessibility_notes: str | None | msgspec.UnsetType = msgspec.UNSET
     other_special_care: str | None | msgspec.UnsetType = msgspec.UNSET
+    mobility: Literal["independent", "assisted", "wheelchair"] | None | msgspec.UnsetType = (
+        msgspec.UNSET
+    )
+    step_free_access: StrictBool | None | msgspec.UnsetType = msgspec.UNSET
+    equipment_power: StrictBool | None | msgspec.UnsetType = msgspec.UNSET
+    refrigeration: StrictBool | None | msgspec.UnsetType = msgspec.UNSET
+    pickup_required: StrictBool | None | msgspec.UnsetType = msgspec.UNSET
+    pet_count: Count | None | msgspec.UnsetType = msgspec.UNSET
 
 
 class FamilyResources(msgspec.Struct, forbid_unknown_fields=True):
@@ -171,7 +189,7 @@ async def create_family(data: JSONBody[FamilyCreate], request: Request) -> Famil
                 )
             except apsw.ConstraintError:
                 error(409, "family_exists", "This account already has a family profile.")
-            await recompute_disasters(connection, (data.disaster_id,))
+            await recompute_after_edit(connection, (data.disaster_id,))
             family = await require_family(connection, family_id, user)
             await connection.execute("COMMIT")
         except BaseException:
@@ -228,6 +246,16 @@ async def patch_family(
             current = {key: family_data[key] for key in original}
             if current != original:
                 old_disaster_id = original["disaster_id"]
+                if family["disaster_id"] != old_disaster_id and (
+                    await planning_active(connection, old_disaster_id)
+                    or await planning_active(connection, family["disaster_id"])
+                ):
+                    error(
+                        409,
+                        "active_disaster_move",
+                        "A household cannot move between disasters while either operation is "
+                        "active. End the evacuation before moving it.",
+                    )
                 family["updated_at"] = timestamp(now())
                 await connection.execute(
                     "UPDATE families SET disaster_id = ?, adults = ?, children = ?, latitude = ?, longitude = ?, "
@@ -244,7 +272,7 @@ async def patch_family(
                         family_id,
                     ),
                 )
-                await recompute_disasters(
+                await recompute_after_edit(
                     connection, sorted({old_disaster_id, family["disaster_id"]})
                 )
             await connection.execute("COMMIT")

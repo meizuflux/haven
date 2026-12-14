@@ -1,15 +1,17 @@
 import { useState } from 'react'
-import { Check, RotateCcw } from 'lucide-react'
+import { Check, CheckCheck, RotateCcw } from 'lucide-react'
 import type { Report, ReportStatus } from '../api/types'
 import { useData } from '../data'
-import { errorMessage } from '../lib/ops'
+import { errorMessage, reportActions } from '../lib/ops'
 
-// Resolve or reopen a family report. Resolved reports drop out of
-// the open help-request counts and the "Needs action" list.
-export default function ReportActions({ report }: { report: Report; compact?: boolean }) {
+// Acknowledge, resolve or reopen a family report. Each action is an explicit
+// status change, so received, acknowledged and resolved stay distinguishable.
+export default function ReportActions({ report, compact = false }: { report: Report; compact?: boolean }) {
   const d = useData()
   const [busy, setBusy] = useState<ReportStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const states = reportActions(report.status)
+  const size = compact ? 'btn btn-sm' : 'btn'
 
   const set = async (status: ReportStatus) => {
     setBusy(status)
@@ -25,12 +27,18 @@ export default function ReportActions({ report }: { report: Report; compact?: bo
 
   return (
     <>
-      {report.status !== 'resolved' ? (
-        <button className="btn btn-sm btn-resolve" disabled={!!busy} onClick={() => set('resolved')}>
+      {states.acknowledge && (
+        <button className={size} disabled={!!busy} onClick={() => set('acknowledged')}>
+          <CheckCheck size={13} aria-hidden="true" /> {busy === 'acknowledged' ? 'Saving…' : 'Acknowledge'}
+        </button>
+      )}
+      {states.resolve && (
+        <button className={`${size} btn-resolve`} disabled={!!busy} onClick={() => set('resolved')}>
           <Check size={13} aria-hidden="true" /> {busy === 'resolved' ? 'Saving…' : 'Resolve'}
         </button>
-      ) : (
-        <button className="btn btn-sm" disabled={!!busy} onClick={() => set('received')}>
+      )}
+      {states.reopen && (
+        <button className={size} disabled={!!busy} onClick={() => set('received')}>
           <RotateCcw size={13} aria-hidden="true" /> {busy === 'received' ? 'Saving…' : 'Reopen'}
         </button>
       )}

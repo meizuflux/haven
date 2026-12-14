@@ -19,6 +19,10 @@ REQUIREMENTS = [
     "pets",
     "child_friendly",
     "special_care",
+    "accessible_spaces",
+    "powered_spaces",
+    "refrigerated_spaces",
+    "pet_spaces",
 ]
 
 
@@ -340,7 +344,13 @@ def test_preview_shapes_and_policies(hurricane_client):
     }
     assert sick["location"] == {"latitude": 27.0, "longitude": -81.99}
     assert sick["has_car"] is False and healthy["has_car"] is True
-    assert sick["requirements"] == ["medication", "medical_staff", "pets", "child_friendly"]
+    assert sick["requirements"] == [
+        "medication",
+        "medical_staff",
+        "pets",
+        "child_friendly",
+        "pet_spaces",
+    ]
     assert healthy["requirements"] == []
 
     shelters = {row["name"]: row["shelter_id"] for row in preview["naive"]["shelters"]}

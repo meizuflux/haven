@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS reports (
     created_at TEXT NOT NULL,
     UNIQUE (family_id, client_request_id)
 );
+CREATE INDEX IF NOT EXISTS reports_family_created_idx ON reports(family_id, created_at DESC, id DESC);
 -- Shared across workers; expired counters are cleared on login.
 CREATE TABLE IF NOT EXISTS login_attempts (
     key TEXT PRIMARY KEY,

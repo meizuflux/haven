@@ -1,9 +1,11 @@
 """Coordinated household allocation with Google OR-Tools CP-SAT.
 
 Every household gets one open/full destination whenever one exists. Requirements
-outrank capacity, balanced utilization, supplies, travel without a car, all travel,
-and finally moves.
+outrank people and quantified resource capacity, balanced utilization, supplies,
+travel without a car, all travel, and finally moves.
 Capacity is soft: shortages produce overflow rather than dropped households.
+Resource demand is counted from explicit structured fields only; unknown counts
+are never invented and are reported as provisional by ``placement_outcomes``.
 The bounded solver starts from complete assignments and never returns a result
 worse than its seed under the same lexicographic objective.
 """
@@ -22,12 +24,21 @@ _CLINICAL_REQUIREMENTS = {"medical_staff", "medication", "wheelchair_accessible"
 _SUPPLY_PENALTY = {"available": 0, "limited": 1, "unknown": 2, "unavailable": 3}
 
 
+# Capacity objectives are the hard-priority prefix of every profile. Resource
+# limits join people capacity here, before utilization and travel preferences.
+_CAPACITY_OBJECTIVES = (
+    "physical_overflow",
+    "budget_overflow",
+    "peak_overflow",
+    "resource_overflow",
+)
 # Care and other required needs are protected before every profile below.
 PRIORITY_PROFILES = {
     "needs_first": (
         "physical_overflow",
         "budget_overflow",
         "peak_overflow",
+        "resource_overflow",
         "supplies",
         "no_car_distance",
         "distance",
@@ -37,6 +48,7 @@ PRIORITY_PROFILES = {
         "physical_overflow",
         "budget_overflow",
         "peak_overflow",
+        "resource_overflow",
         "headroom",
         "supplies",
         "no_car_distance",
@@ -47,6 +59,7 @@ PRIORITY_PROFILES = {
         "physical_overflow",
         "budget_overflow",
         "peak_overflow",
+        "resource_overflow",
         "utilization",
         "supplies",
         "no_car_distance",
@@ -57,6 +70,7 @@ PRIORITY_PROFILES = {
         "physical_overflow",
         "budget_overflow",
         "peak_overflow",
+        "resource_overflow",
         "supplies",
         "no_car_distance",
         "distance",
@@ -65,6 +79,16 @@ PRIORITY_PROFILES = {
     ),
 }
 DEFAULT_PRIORITY_PROFILE = "headroom"
+
+# Quantified shelter resources. Demand is one unit per requesting household,
+# except pet spaces, which use the declared pet count.
+_RESOURCE_REQUIREMENTS = (
+    "accessible_spaces",
+    "powered_spaces",
+    "refrigerated_spaces",
+    "pet_spaces",
+)
+_OUTCOME_RANK = {"confirmed": 0, "provisional": 1, "requires_intervention": 2}
 
 
 @dataclass
@@ -86,6 +110,33 @@ def household_size(family: dict[str, Any]) -> int:
 def compatible(family: dict[str, Any], shelter: dict[str, Any]) -> bool:
     """Return whether an open shelter satisfies the family's listed needs."""
     return shelter["status"] == "open" and not compatibility_mismatches(family, shelter)
+
+
+def resource_demands(family: dict[str, Any]) -> dict[str, int | None]:
+    """Units of each quantified resource the household declares needing.
+
+    Needs come from explicit structured fields only; prose notes, availability
+    labels and missing values are never parsed into quantities. ``pet_count``
+    absent while pets are requested means at least one pet but an unknown count,
+    reported as ``None`` so callers cannot silently confirm it.
+    """
+    needs = family["needs"]
+    pet_count = needs.get("pet_count")
+    if pet_count is not None:
+        pet_spaces: int | None = max(0, int(pet_count))
+    elif needs.get("pets"):
+        pet_spaces = None
+    else:
+        pet_spaces = 0
+    return {
+        "accessible_spaces": int(
+            needs.get("mobility") in {"assisted", "wheelchair"}
+            or needs.get("step_free_access") is True
+        ),
+        "powered_spaces": int(needs.get("equipment_power") is True),
+        "refrigerated_spaces": int(needs.get("refrigeration") is True),
+        "pet_spaces": pet_spaces,
+    }
 
 
 def compatibility_mismatches(family: dict[str, Any], shelter: dict[str, Any]) -> list[str]:
@@ -112,7 +163,144 @@ def compatibility_mismatches(family: dict[str, Any], shelter: dict[str, Any]) ->
         "limited",
     }:
         mismatches.append("medication")
+    # A quantified zero is a known unsupported requirement. Missing counts stay
+    # unknown and are assessed by placement_outcomes, never inferred.
+    capacity = shelter.get("capacity") or {}
+    for resource, quantity in resource_demands(family).items():
+        if (quantity is None or quantity > 0) and capacity.get(resource) == 0:
+            mismatches.append(resource)
     return mismatches
+
+
+def resource_deficits(
+    families: list[dict[str, Any]],
+    shelters: list[dict[str, Any]],
+    assigned: dict[str, dict[str, Any] | None],
+) -> dict[str, int]:
+    """Units by which known demand exceeds quantified counts, per resource.
+
+    Shelters without an explicit count are unknown and contribute no invented
+    deficit. Unknown household demand is likewise excluded here; placement
+    outcomes report it as provisional.
+    """
+    by_id = {shelter["id"]: shelter for shelter in shelters}
+    totals: dict[str, dict[str, int]] = {}
+    for family in families:
+        selected = assigned.get(family["id"])
+        if selected is None or selected["id"] not in by_id:
+            continue
+        shelter_totals = totals.setdefault(selected["id"], dict.fromkeys(_RESOURCE_REQUIREMENTS, 0))
+        for resource, quantity in resource_demands(family).items():
+            if quantity is not None:
+                shelter_totals[resource] += quantity
+    deficits = dict.fromkeys(_RESOURCE_REQUIREMENTS, 0)
+    for shelter_id, shelter_totals in totals.items():
+        capacity = by_id[shelter_id].get("capacity") or {}
+        for resource, limit in capacity.items():
+            if resource in deficits and limit is not None:
+                deficits[resource] += max(0, shelter_totals[resource] - int(limit))
+    return deficits
+
+
+def placement_outcomes(
+    families: list[dict[str, Any]],
+    shelters: list[dict[str, Any]],
+    assigned: dict[str, dict[str, Any] | None],
+) -> dict[str, dict[str, Any]]:
+    """Independently classify each assignment, including arbitrary stale plans.
+
+    ``assigned`` maps each family id to a shelter dictionary or ``None``.
+    Outcomes are recomputed from the assignment and the supplied shelters, so a
+    stale published plan and a nearest-shelter baseline are judged exactly like
+    a fresh solve. ``confirmed`` means a live destination with known people
+    capacity, no quantified resource shortage, and no outstanding transport
+    request. Unknown counts and an explicit pickup request with no recorded
+    transport confirmation are ``provisional``; quantified overbooking,
+    missing/closed destinations and unmet requirements
+    ``requires_intervention``. Unknown demand is never invented or counted as a
+    deficit.
+    """
+    by_id = {shelter["id"]: shelter for shelter in shelters}
+    loads: dict[str, int] = {}
+    demand: dict[str, dict[str, int]] = {}
+    for family in families:
+        selected = assigned.get(family["id"])
+        if selected is None or selected["id"] not in by_id:
+            continue
+        totals = demand.setdefault(selected["id"], dict.fromkeys(_RESOURCE_REQUIREMENTS, 0))
+        loads[selected["id"]] = loads.get(selected["id"], 0) + household_size(family)
+        for resource, quantity in resource_demands(family).items():
+            if quantity is not None:
+                totals[resource] += quantity
+
+    outcomes: dict[str, dict[str, Any]] = {}
+    for family in families:
+        selected = assigned.get(family["id"])
+        if selected is None:
+            outcomes[family["id"]] = {
+                "placement_status": "requires_intervention",
+                "reasons": ["no_destination"],
+            }
+            continue
+        current = by_id.get(selected["id"])
+        if current is None:
+            outcomes[family["id"]] = {
+                "placement_status": "requires_intervention",
+                "reasons": ["destination_unknown"],
+            }
+            continue
+        reasons: list[str] = []
+        status = "confirmed"
+
+        def note(level: str, reason: str) -> None:
+            nonlocal status
+            if reason not in reasons:
+                reasons.append(reason)
+            if _OUTCOME_RANK[level] > _OUTCOME_RANK[status]:
+                status = level
+
+        # No transport confirmation is stored, so an explicit pickup request
+        # always remains pending rather than being promised by a plan.
+        if family["needs"].get("pickup_required") is True:
+            note("provisional", "pickup_pending")
+
+        capacity = current.get("capacity") or {}
+        if current["status"] not in {"open", "full"}:
+            note("requires_intervention", "destination_closed_or_invalid")
+        for mismatch in compatibility_mismatches(family, current):
+            # Resource keys are reported below with their quantified details.
+            if mismatch not in _RESOURCE_REQUIREMENTS:
+                note("requires_intervention", f"unsupported:{mismatch}")
+
+        total = capacity.get("total_people")
+        budget = current.get("allocation_budget")
+        if total is None or budget is None:
+            note("provisional", "people_capacity_unknown")
+        else:
+            # A full or closed site offers no new allocation budget.
+            effective_budget = int(budget) if current["status"] == "open" else 0
+            limit = max(0, min(int(total), effective_budget))
+            if loads.get(current["id"], 0) > limit:
+                note("requires_intervention", "people_capacity_overflow")
+
+        demands = resource_demands(family)
+        for resource in _RESOURCE_REQUIREMENTS:
+            quantity = demands[resource]
+            count = capacity.get(resource)
+            if quantity is None:
+                if count == 0:
+                    note("requires_intervention", f"{resource}_shortage")
+                elif count is None:
+                    note("provisional", f"{resource}_unknown")
+                else:
+                    note("provisional", f"{resource}_demand_unknown")
+            elif quantity > 0:
+                if count is None:
+                    note("provisional", f"{resource}_unknown")
+                elif demand[current["id"]][resource] > int(count):
+                    note("requires_intervention", f"{resource}_shortage")
+        outcomes[family["id"]] = {"placement_status": status, "reasons": reasons}
+    return outcomes
 
 
 def distance(family: dict[str, Any], shelter: dict[str, Any]) -> float:
@@ -148,6 +336,7 @@ def allocate_disaster(
     max_solve_seconds: float | None = None,
     priority_profile: str | None = None,
     diagnostics: AllocationDiagnostics | None = None,
+    stable: bool = False,
 ) -> tuple[dict[str, dict[str, Any] | None], dict[str, int]]:
     """Return complete choices and remaining budgets without mutating inputs.
 
@@ -159,13 +348,24 @@ def allocate_disaster(
 
     Distance is rounded to meters and summed per household. Supply labels are
     preferences weighted by household size, never invented inventory quantities.
+    Quantified resource counts are hard capacity preferences: a proven zero
+    deficit is fixed, while unavoidable shortage stays visible as overflow.
     Closed/absent shelters are the only reason a destination can be None.
+    ``stable`` keeps the prior destination ahead of travel and supply preferences
+    (after requirements and capacity) for an active operation; prior assignments
+    also seed and hint the search.
     """
     started = time.monotonic()
     profile = DEFAULT_PRIORITY_PROFILE if priority_profile is None else priority_profile
     if profile not in PRIORITY_PROFILES:
         raise ValueError(f"Unknown allocation priority profile: {profile}")
     objective_names = PRIORITY_PROFILES[profile]
+    if stable:
+        # Retention follows every capacity objective and precedes utilization,
+        # supplies and travel during an active plan's recomputation.
+        stable_names = tuple(name for name in objective_names if name != "moves")
+        insertion = max(stable_names.index(name) for name in _CAPACITY_OBJECTIVES) + 1
+        objective_names = (*stable_names[:insertion], "moves", *stable_names[insertion:])
     if diagnostics is not None:
         diagnostics.profile = profile
         diagnostics.stages.clear()
@@ -188,6 +388,20 @@ def allocate_disaster(
     # A full shelter offers no new budget even if its stored count is positive.
     budgets = [s["allocation_budget"] if s["status"] == "open" else 0 for s in destinations]
     effective_capacity = [max(0, min(totals[j], budgets[j])) for j in range(len(destinations))]
+    demands = [resource_demands(family) for family in ordered]
+    resource_totals = {
+        resource: sum(max(0, quantity.get(resource) or 0) for quantity in demands)
+        for resource in _RESOURCE_REQUIREMENTS
+    }
+    # Missing counts are unknown, never a zero or invented stock level.
+    resource_limits = [
+        {
+            resource: int(limit) if limit is not None else None
+            for resource in _RESOURCE_REQUIREMENTS
+            for limit in [destinations[j].get("capacity", {}).get(resource)]
+        }
+        for j in range(len(destinations))
+    ]
     options: list[list[int]] = []
     trips: list[dict[int, int]] = []
     supplies: list[dict[int, int]] = []
@@ -220,6 +434,20 @@ def allocate_disaster(
                 (1000 * physical[j] + max(1, totals[j]) - 1) // max(1, totals[j])
                 for j in range(len(destinations))
             ),
+            "resource_overflow": sum(
+                max(
+                    0,
+                    sum(
+                        demands[i].get(resource) or 0
+                        for i, selected in enumerate(selection)
+                        if selected == j
+                    )
+                    - limit,
+                )
+                for j in range(len(destinations))
+                for resource, limit in resource_limits[j].items()
+                if limit is not None
+            ),
             "no_car_distance": sum(
                 trips[i][j]
                 for i, j in enumerate(selection)
@@ -242,6 +470,7 @@ def allocate_disaster(
     # Always have a complete, needs-respecting placement before calling CP-SAT.
     best = [0] * len(ordered)
     loads = [0] * len(destinations)
+    resource_loads = [dict.fromkeys(_RESOURCE_REQUIREMENTS, 0) for _ in destinations]
     for i in sorted(
         range(len(ordered)),
         key=lambda i: (
@@ -260,6 +489,12 @@ def allocate_disaster(
                 "budget_overflow": max(0, projected - budgets[j]) - max(0, loads[j] - budgets[j]),
                 "peak_overflow": (1000 * max(0, projected - totals[j]) + max(1, totals[j]) - 1)
                 // max(1, totals[j]),
+                "resource_overflow": sum(
+                    max(0, resource_loads[j][resource] + (demands[i].get(resource) or 0) - limit)
+                    - max(0, resource_loads[j][resource] - limit)
+                    for resource, limit in resource_limits[j].items()
+                    if limit is not None
+                ),
                 "utilization": sum(
                     max(0, 20 * projected - step * effective_capacity[j])
                     - max(0, 20 * loads[j] - step * effective_capacity[j])
@@ -276,16 +511,20 @@ def allocate_disaster(
 
         best[i] = min(options[i], key=seed_key)
         loads[best[i]] += sizes[i]
+        for resource, quantity in demands[i].items():
+            resource_loads[best[i]][resource] += quantity or 0
 
     # A prior complete result can be better than the greedy seed, particularly
-    # after a bounded run. Retain it unless this invocation improves the score.
+    # after a bounded run. Retain it unless this invocation improves the score;
+    # in stable mode an exact tie keeps the prior plan.
     previous = [
         next(
             (j for j in options[i] if destinations[j]["id"] == prior_shelter.get(f["id"])), best[i]
         )
         for i, f in enumerate(ordered)
     ]
-    if score(previous) < score(best):
+    previous_score = score(previous)
+    if previous_score < score(best) or (stable and previous_score == score(best)):
         best = previous
     best_score = score(best)
 
@@ -301,8 +540,8 @@ def allocate_disaster(
     # avoiding 19 auxiliary congestion variables per site in the common case.
     band_optimum = (
         profile == "balanced"
-        and best_score[:3] == (0, 0, 0)
-        and best_score[3] == global_utilization_bound
+        and all(best_score[objective_names.index(name)] == 0 for name in _CAPACITY_OBJECTIVES)
+        and best_score[objective_names.index("utilization")] == global_utilization_bound
         and sum(effective_capacity) > 0
     )
     band = min(19, 20 * total_people // max(1, sum(effective_capacity)))
@@ -317,6 +556,7 @@ def allocate_disaster(
     utilization = []
     headroom = []
     budget_overflow = []
+    resource_overflow = []
     peak_overflow = model.new_int_var(0, total_people * 1000, "peak_overflow_per_thousand")
     for j in range(len(destinations)):
         load = cp_model.LinearExpr.sum(
@@ -327,6 +567,24 @@ def allocate_disaster(
         model.add_max_equality(physical, [0, load - totals[j]])
         model.add_max_equality(budget, [0, load - budgets[j]])
         model.add(peak_overflow * max(1, totals[j]) >= physical * 1000)
+        if "resource_overflow" in objective_names:
+            for resource, limit in resource_limits[j].items():
+                if limit is None:
+                    continue
+                used = cp_model.LinearExpr.sum(
+                    [
+                        (demands[i].get(resource) or 0) * row[j]
+                        for i, row in enumerate(choices)
+                        if j in row
+                    ]
+                )
+                excess = model.new_int_var(
+                    0,
+                    resource_totals[resource],
+                    f"{resource}_overflow_{j}",
+                )
+                model.add(excess >= used - limit)
+                resource_overflow.append(excess)
         if "headroom" in objective_names:
             excess = model.new_int_var(0, total_people * 20, f"headroom_{j}")
             model.add(excess >= 20 * load - 19 * effective_capacity[j])
@@ -359,6 +617,7 @@ def allocate_disaster(
         "physical_overflow": cp_model.LinearExpr.sum(physical_overflow),
         "budget_overflow": cp_model.LinearExpr.sum(budget_overflow),
         "peak_overflow": peak_overflow,
+        "resource_overflow": cp_model.LinearExpr.sum(resource_overflow),
         "no_car_distance": assignment_cost(trips, without_car=True),
         "distance": assignment_cost(trips),
         "supplies": assignment_cost(supplies),
@@ -377,6 +636,7 @@ def allocate_disaster(
             1000 * max(0, total_people - sum(totals)) + sum(max(1, total) for total in totals) - 1
         )
         // sum(max(1, total) for total in totals),
+        "resource_overflow": 0,
         "utilization": global_utilization_bound,
         "headroom": max(0, 20 * total_people - 19 * sum(effective_capacity)),
         "supplies": sum(min(row.values()) for row in supplies),

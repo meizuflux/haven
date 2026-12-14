@@ -43,6 +43,12 @@ class FamilyNeeds(TypedDict):
     medical_notes: str | None
     accessibility_notes: str | None
     other_special_care: str | None
+    mobility: NotRequired[Literal["independent", "assisted", "wheelchair"] | None]
+    step_free_access: NotRequired[bool | None]
+    equipment_power: NotRequired[bool | None]
+    refrigeration: NotRequired[bool | None]
+    pickup_required: NotRequired[bool | None]
+    pet_count: NotRequired[int | None]
 
 
 class FamilyResourcesResponse(TypedDict):
@@ -84,6 +90,10 @@ class DisasterList(TypedDict):
 class ShelterCapacity(TypedDict):
     total_people: int
     available_people: int
+    accessible_spaces: NotRequired[int | None]
+    powered_spaces: NotRequired[int | None]
+    refrigerated_spaces: NotRequired[int | None]
+    pet_spaces: NotRequired[int | None]
 
 
 class PlanCapacity(TypedDict):
@@ -169,6 +179,7 @@ class Plan(TypedDict):
     family_id: str
     disaster_id: str
     status: Literal["recommended", "no_match"]
+    placement_status: NotRequired[Literal["confirmed", "provisional", "requires_intervention"]]
     shelter: PlanShelter | None
     reason: str
     instructions: list[str]
@@ -183,6 +194,37 @@ class PlanPage(TypedDict):
     total: int
     limit: int
     offset: int
+
+
+class AllocationMove(TypedDict):
+    family_id: str
+    from_shelter_id: str | None
+    to_shelter_id: str | None
+
+
+class AllocationDraft(TypedDict):
+    revision: str
+    moves: list[AllocationMove]
+    unresolved_households: int
+    mean_km_delta: float | None
+
+
+class AllocationPublished(TypedDict):
+    published: Literal[True]
+
+
+class AllocationDiagnosticStage(TypedDict):
+    objective: str
+    status: str
+    value: NotRequired[float | None]
+    bound: NotRequired[float | None]
+
+
+class AllocationDiagnostics(TypedDict):
+    profile: str
+    status: str
+    elapsed_seconds: float
+    stages: list[AllocationDiagnosticStage]
 
 
 class Update(TypedDict):
@@ -221,6 +263,10 @@ Requirement = Literal[
     "pets",
     "child_friendly",
     "special_care",
+    "accessible_spaces",
+    "powered_spaces",
+    "refrigerated_spaces",
+    "pet_spaces",
 ]
 
 
@@ -241,6 +287,8 @@ class Destination(TypedDict):
     shelter_id: str | None
     distance_km: float | None
     unmet: list[Requirement]
+    placement_status: NotRequired[Literal["confirmed", "provisional", "requires_intervention"]]
+    reasons: NotRequired[list[str]]
 
 
 class EvacuationHousehold(TypedDict):
@@ -291,6 +339,9 @@ class EvacuationMetrics(TypedDict):
     min_utilization: float | None
     travel: TravelSummary
     shelters: list[ShelterLoad]
+    placement_outcomes: NotRequired[dict[str, int]]
+    placement_reasons: NotRequired[dict[str, int]]
+    resource_deficits: NotRequired[dict[str, int]]
 
 
 class EvacuationPreview(TypedDict):
@@ -299,6 +350,7 @@ class EvacuationPreview(TypedDict):
     households: list[EvacuationHousehold]
     naive: EvacuationMetrics
     personalized: EvacuationMetrics
+    diagnostics: NotRequired[AllocationDiagnostics]
 
 
 BEARER = [{"BearerAuth": []}]

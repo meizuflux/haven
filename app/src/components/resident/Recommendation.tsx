@@ -6,7 +6,7 @@ import React from 'react';
 import { ActivityIndicator, Text, View } from 'react-native';
 import { type } from '../../constants/theme';
 import { distanceKm } from '../../resident/api';
-import { availabilityReport } from '../../resident/rules';
+import { availabilityReport, describePlacement } from '../../resident/rules';
 import { ago, clock } from '../../resident/time';
 import type { Household, Recommendation as Rec, ShelterAssessment } from '../../resident/types';
 import { Icon } from './Icon';
@@ -15,9 +15,9 @@ import { NEED_VISUAL, NeedBadge, ShelterArt, Stat } from './visuals';
 
 export const km = (h: Household, a: ShelterAssessment) => `${distanceKm(h.location, a.shelter).toFixed(1)} km`;
 
-export function Recommendation({ rec, household, now, updating, lastChange, onEditNeeds, onMessage }: {
+export function Recommendation({ rec, household, now, updating, lastChange, onEditNeeds, onMessage, onAssistance }: {
   rec: Rec; household: Household; now: number; updating: boolean; lastChange: string[];
-  onEditNeeds?: () => void; onMessage: () => void;
+  onEditNeeds?: () => void; onMessage: () => void; onAssistance?: (kind: 'transport' | 'other') => void;
 }) {
   const { c, s } = useDash();
 
@@ -41,11 +41,11 @@ export function Recommendation({ rec, household, now, updating, lastChange, onEd
   );
 
   if (!rec.destination || rec.status === 'none') {
-    return <View style={{ gap: 16 }}>{changed}<NoDestination rec={rec} onMessage={onMessage} onEditNeeds={onEditNeeds} /></View>;
+    return <View style={{ gap: 16 }}>{changed}<NoDestination rec={rec} onMessage={onMessage} onEditNeeds={onEditNeeds} onAssistance={onAssistance} /></View>;
   }
 
   if (rec.status === 'unverified') {
-    return <View style={{ gap: 16 }}>{changed}<AssignedWithWarnings rec={rec} household={household} now={now} onMessage={onMessage} onEditNeeds={onEditNeeds} /></View>;
+    return <View style={{ gap: 16 }}>{changed}<AssignedWithWarnings rec={rec} household={household} now={now} onMessage={onMessage} onEditNeeds={onEditNeeds} onAssistance={onAssistance} /></View>;
   }
 
   const d = rec.destination;
@@ -74,8 +74,9 @@ export function Recommendation({ rec, household, now, updating, lastChange, onEd
           </View>
 
           <PlanGuidance rec={rec} />
-          <Freshness assessment={d} now={now} reserved={rec.reserved} />
+          <Freshness assessment={d} now={now} reserved={rec.reserved} placement={rec.placement} recommended />
           <Unknowns rec={rec} assessment={d} onEditNeeds={onEditNeeds} />
+          <PlanActions onMessage={onMessage} onEditNeeds={onEditNeeds} onAssistance={onAssistance} />
         </View>
       </View>
     </View>
@@ -83,14 +84,21 @@ export function Recommendation({ rec, household, now, updating, lastChange, onEd
 }
 
 /** A plan-assigned shelter that still has warnings: keep the real destination and say what is not confirmed. */
-function AssignedWithWarnings({ rec, household, now, onMessage, onEditNeeds }: {
+function AssignedWithWarnings({ rec, household, now, onMessage, onEditNeeds, onAssistance }: {
   rec: Rec; household: Household; now: number; onMessage: () => void; onEditNeeds?: () => void;
+  onAssistance?: (kind: 'transport' | 'other') => void;
 }) {
   const { c, s } = useDash();
   const d = rec.destination;
   if (!d) return null;
   const alertCount = rec.guidance.alerts.length;
   const critical = rec.guidance.alerts.some((a) => a.severity === 'critical');
+  const described = describePlacement(rec.placement, rec.reserved, false);
+  const placement = described.label;
+  const explanation = `${described.explanation}${alertCount > 0
+    ? ` ${critical ? 'A critical plan warning' : 'A plan warning'} is shown below.`
+    : ''}`;
+  const noticeTone = critical || described.tone === 'critical' ? 'critical' : 'attention';
   return (
     <View style={{ gap: 16 }} accessibilityLiveRegion="polite" aria-live="polite">
       <View style={[s.panel, { padding: 0, gap: 0, overflow: 'hidden', borderColor: c.amber }]}>
@@ -107,19 +115,17 @@ function AssignedWithWarnings({ rec, household, now, onMessage, onEditNeeds }: {
         </View>
 
         <View style={{ padding: 20, gap: 20 }}>
-          <InlineNotice tone={critical ? 'critical' : 'attention'} icon="alert-triangle" title="Assigned, but not confirmed as suitable">
-            The coordination plan selected this shelter for your household. {alertCount > 0
-              ? `${critical ? 'A critical plan warning' : 'A plan warning'} means it is not confirmed as suitable.`
-              : 'The checks below do not confirm that it is suitable.'} Confirm support before you travel.
+          <InlineNotice tone={noticeTone} icon="alert-triangle" title={placement}>
+            {explanation}
           </InlineNotice>
 
           <AssessmentStats assessment={d} household={household} />
           <Checks assessment={d} />
           <PlanGuidance rec={rec} />
-          <Freshness assessment={d} now={now} reserved={rec.reserved} />
+          <Freshness assessment={d} now={now} reserved={rec.reserved} placement={rec.placement} />
           <Unknowns rec={rec} assessment={d} onEditNeeds={onEditNeeds} />
 
-          <PlanActions onMessage={onMessage} onEditNeeds={onEditNeeds} />
+          <PlanActions onMessage={onMessage} onEditNeeds={onEditNeeds} onAssistance={onAssistance} />
         </View>
       </View>
     </View>
@@ -127,7 +133,9 @@ function AssignedWithWarnings({ rec, household, now, onMessage, onEditNeeds }: {
 }
 
 /** The true no-match state: no destination was assigned, so do not imply one was selected. */
-function NoDestination({ rec, onMessage, onEditNeeds }: { rec: Rec; onMessage: () => void; onEditNeeds?: () => void }) {
+function NoDestination({ rec, onMessage, onEditNeeds, onAssistance }: {
+  rec: Rec; onMessage: () => void; onEditNeeds?: () => void; onAssistance?: (kind: 'transport' | 'other') => void;
+}) {
   const { c, s } = useDash();
   const critical = rec.guidance.alerts.some((a) => a.severity === 'critical');
   return (
@@ -162,17 +170,25 @@ function NoDestination({ rec, onMessage, onEditNeeds }: { rec: Rec; onMessage: (
         </View>
       )}
 
-      <PlanActions onMessage={onMessage} onEditNeeds={onEditNeeds} note="Keep following official instructions." />
+      <PlanActions onMessage={onMessage} onEditNeeds={onEditNeeds} onAssistance={onAssistance} note="Keep following official instructions." />
     </View>
   );
 }
 
 /** Shared coordination actions for both no-destination and warned-assignment states. */
-function PlanActions({ onMessage, onEditNeeds, note }: { onMessage: () => void; onEditNeeds?: () => void; note?: string }) {
+function PlanActions({ onMessage, onEditNeeds, onAssistance, note }: {
+  onMessage: () => void; onEditNeeds?: () => void; onAssistance?: (kind: 'transport' | 'other') => void; note?: string;
+}) {
   const { s } = useDash();
   return (
     <View style={{ gap: 8 }}>
       <Action title="Message the coordination desk" icon="message-circle" onPress={onMessage} />
+      {onAssistance && (
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+          <Action testID="resident-request-transport" title="Request transport" icon="truck" variant="secondary" onPress={() => onAssistance('transport')} />
+          <Action testID="resident-request-other" title="Other assistance" icon="life-buoy" variant="secondary" onPress={() => onAssistance('other')} />
+        </View>
+      )}
       {onEditNeeds && <LinkButton title="Review household needs" icon="edit-2" onPress={onEditNeeds} />}
       {note && <Text style={s.secondary}>{note}</Text>}
     </View>
@@ -250,10 +266,14 @@ function Spaces({ assessment, household }: { assessment: ShelterAssessment; hous
   return <Stat icon="users" value={String(n)} label={short ? 'spaces · too few' : n < 10 ? 'spaces · limited' : 'spaces reported'} tone={short ? c.red : n < 10 ? c.amber : c.green} />;
 }
 
-/** When availability was reported, and that nothing is a confirmed placement. */
-function Freshness({ assessment, now, reserved }: { assessment: ShelterAssessment; now: number; reserved: boolean }) {
+/** When availability was reported, and what the plan does (and does not) confirm about the placement. */
+function Freshness({ assessment, now, reserved, placement, recommended = false }: {
+  assessment: ShelterAssessment; now: number; reserved: boolean; placement: Rec['placement']; recommended?: boolean;
+}) {
   const { s } = useDash();
   const report = availabilityReport(assessment, now);
+  const described = describePlacement(placement, reserved, recommended);
+  const spaceTone = described.tone === 'confirmed' ? 'confirmed' : described.tone;
   return (
     <View style={{ gap: 4 }}>
       {report && (
@@ -261,9 +281,12 @@ function Freshness({ assessment, now, reserved }: { assessment: ShelterAssessmen
           Availability reported {clock(report.at)} ({ago(now, report.at)}){report.stale ? ' · may be out of date' : ''}
         </StatusLabel>
       )}
-      {reserved
-        ? <StatusLabel tone="neutral" icon="info">Space counted for you in the coordinators’ plan. Placement not confirmed.</StatusLabel>
-        : <StatusLabel tone="neutral" icon="info">Placement not confirmed. No space is reserved.</StatusLabel>}
+      <StatusLabel testID="resident-placement-status" tone={described.tone} icon={described.tone === 'confirmed' ? 'check-circle' : described.tone === 'critical' ? 'alert-circle' : 'info'}>
+        {described.label}
+      </StatusLabel>
+      <StatusLabel testID="resident-space-status" tone={spaceTone} icon={spaceTone === 'confirmed' ? 'check-circle' : 'info'}>
+        {described.space}
+      </StatusLabel>
       {report?.stale && <Text style={[s.secondary, { paddingLeft: 24 }]}>Check again before you leave.</Text>}
     </View>
   );

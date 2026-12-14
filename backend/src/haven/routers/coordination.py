@@ -13,7 +13,7 @@ from litestar.params import FromPath, JSONBody, QueryParameter
 from litestar.response import Response
 
 from haven.activity import record_activity
-from haven.allocation import public_plan, recompute_disasters
+from haven.allocation import planning_active, public_plan, recompute_disasters
 from haven.api_common import error, require_disaster, require_family
 from haven.auth import (
     authenticate_digest,
@@ -99,7 +99,11 @@ async def generate_plan(family_id: FromPath[str], request: Request) -> Plan:
         await connection.execute("BEGIN IMMEDIATE")
         try:
             family = await require_family(connection, family_id, user)
-            await recompute_disasters(connection, (family["disaster_id"],))
+            # During an active operation the published ledger is the contract.
+            # Generating a family plan must never silently republish a
+            # reallocation; operators review and publish an explicit draft.
+            if not await planning_active(connection, family["disaster_id"]):
+                await recompute_disasters(connection, (family["disaster_id"],))
             row = await (
                 await connection.execute(
                     "SELECT plan_json FROM plans WHERE family_id = ? ORDER BY version DESC LIMIT 1",
@@ -139,10 +143,16 @@ async def get_plan(
     wait_seconds: Annotated[int, QueryParameter(ge=0, le=25)] = 0,
 ) -> Plan | Response:
     deadline = time.monotonic() + wait_seconds
-    auth_digest = cast(str, request.auth)
+    auth_digest = cast(str | None, request.auth)
     while True:
         async with connect() as connection:
-            user = await authenticate_digest(auth_digest, connection)
+            # Live requests re-check the revocable bearer digest; the demo uses the identity
+            # bound by its session middleware instead.
+            user = (
+                await authenticate_digest(auth_digest, connection)
+                if auth_digest
+                else get_authenticated_user(request)
+            )
             await require_family(connection, family_id, user)
             row = await (
                 await connection.execute(
@@ -240,6 +250,24 @@ async def create_report(
 
 
 @get(
+    "/families/{family_id:str}/reports",
+    tags=["Reports"],
+    security=BEARER,
+    guards=[authenticated_guard],
+    responses=errors(401, 403, 404, 500),
+    description="Family owner or operator only. List this household's reports, newest first.",
+)
+async def list_family_reports(family_id: FromPath[str], request: Request) -> ReportList:
+    async with connect() as connection:
+        await require_family(connection, family_id, get_authenticated_user(request))
+        cursor = await connection.execute(
+            f"SELECT {projection(REPORT_COLUMNS)} FROM reports WHERE family_id = ? ORDER BY created_at DESC, id DESC",
+            (family_id,),
+        )
+        return {"reports": [report_from_row(row) async for row in cursor]}
+
+
+@get(
     "/disasters/{disaster_id:str}/reports",
     tags=["Reports"],
     security=BEARER,
@@ -328,6 +356,7 @@ router = Router(
         generate_plan,
         get_plan,
         create_report,
+        list_family_reports,
         list_reports,
         update_report,
     ],

@@ -71,24 +71,30 @@ export async function createOriginServer({ frontendDist, residentDist, apiOrigin
   }
 
   const proxy = (req, res, path) => {
+    const evidence = {
+      method: req.method,
+      path,
+      demo_header: req.headers['x-haven-demo'] || null,
+    }
     const upstream = http.request(
       {
         hostname: api.hostname,
         port: api.port || 80,
         method: req.method,
         path,
-        headers: { ...req.headers, host: api.host },
+        // Preserve the browser's same-origin Host header across the proxy boundary.
+        headers: { ...req.headers, host: req.headers.host },
       },
       (upstreamRes) => {
         res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers)
         upstreamRes.pipe(res)
-        upstreamRes.on('end', () => record({ method: req.method, path, status: upstreamRes.statusCode || 502, proxied: true }))
+        upstreamRes.on('end', () => record({ ...evidence, status: upstreamRes.statusCode || 502, proxied: true }))
       },
     )
     upstream.on('error', (error) => {
       res.writeHead(502, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ error: { code: 'upstream_unavailable', message: error.message } }))
-      record({ method: req.method, path, status: 502, proxied: true, error: error.message })
+      record({ ...evidence, status: 502, proxied: true, error: error.message })
     })
     req.pipe(upstream)
   }
@@ -113,6 +119,11 @@ export async function createOriginServer({ frontendDist, residentDist, apiOrigin
     }
     if (path === '/dashboard') {
       res.writeHead(308, { Location: '/dashboard/' })
+      return res.end()
+    }
+    // Older native-app links used /app/. Keep them working on the same origin.
+    if (path === '/app' || path.startsWith('/app/')) {
+      res.writeHead(308, { Location: `/resident/${path.slice('/app/'.length)}` })
       return res.end()
     }
 

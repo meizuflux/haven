@@ -20,6 +20,8 @@ from haven.allocation_policy import (
     compatibility_mismatches,
     distance,
     household_size,
+    placement_outcomes,
+    resource_deficits,
 )
 from haven.demo_data import DEMO_DISASTER_ID
 from haven.naive_allocation import allocate_nearest
@@ -30,6 +32,13 @@ REQUIREMENTS: tuple[Requirement, ...] = get_args(Requirement)
 # A shelter that supports nothing: every need the household has is a mismatch.
 _BARE_SHELTER: dict[str, Any] = {
     "status": "open",
+    "capacity": {
+        "total_people": 0,
+        "accessible_spaces": 0,
+        "powered_spaces": 0,
+        "refrigerated_spaces": 0,
+        "pet_spaces": 0,
+    },
     "capabilities": {
         "pets_allowed": False,
         "child_friendly": False,
@@ -67,6 +76,7 @@ def summarize(
 ) -> EvacuationMetrics:
     """Outcome counts for one assignment of households to shelters."""
     loads: Counter[str] = Counter()
+    outcomes = placement_outcomes(families, shelters, assigned)
     shelter_unmet: Counter[str] = Counter()
     needed: Counter[str] = Counter()
     unmet_by_need: Counter[str] = Counter()
@@ -120,6 +130,13 @@ def summarize(
         "households": len(families),
         "people": sum(household_size(f) for f in families),
         "unassigned_households": unassigned,
+        "placement_outcomes": dict(
+            Counter(outcome["placement_status"] for outcome in outcomes.values())
+        ),
+        "placement_reasons": dict(
+            Counter(reason for outcome in outcomes.values() for reason in outcome["reasons"])
+        ),
+        "resource_deficits": resource_deficits(families, shelters, assigned),
         "households_with_needs": households_with_needs,
         "unmet_households": unmet_households,
         "needs": [
@@ -147,11 +164,14 @@ def summarize(
     return cast(EvacuationMetrics, metrics)
 
 
-def _destination(family: dict[str, Any], shelter: dict[str, Any] | None) -> dict[str, Any]:
+def _destination(
+    family: dict[str, Any], shelter: dict[str, Any] | None, outcome: dict[str, Any]
+) -> dict[str, Any]:
     return {
         "shelter_id": shelter["id"] if shelter else None,
         "distance_km": round(distance(family, shelter), 3) if shelter else None,
         "unmet": unmet_requirements(family, shelter),
+        **outcome,
     }
 
 
@@ -162,6 +182,8 @@ def build_preview(
 ) -> dict[str, Any]:
     """Per-household destinations and metrics for both strategies (no disaster id/timestamp)."""
     naive_assigned = allocate_nearest(families, shelters)
+    naive_outcomes = placement_outcomes(families, shelters, naive_assigned)
+    personalized_outcomes = placement_outcomes(families, shelters, personalized_assigned)
     return {
         "households": [
             {
@@ -173,8 +195,14 @@ def build_preview(
                 "people": household_size(family),
                 "has_car": bool(family["resources"].get("has_car")),
                 "requirements": household_requirements(family),
-                "naive": _destination(family, naive_assigned.get(family["id"])),
-                "personalized": _destination(family, personalized_assigned.get(family["id"])),
+                "naive": _destination(
+                    family, naive_assigned.get(family["id"]), naive_outcomes[family["id"]]
+                ),
+                "personalized": _destination(
+                    family,
+                    personalized_assigned.get(family["id"]),
+                    personalized_outcomes[family["id"]],
+                ),
             }
             for family in families
         ],

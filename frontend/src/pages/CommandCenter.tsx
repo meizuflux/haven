@@ -4,8 +4,14 @@ import { ArrowRight } from 'lucide-react'
 import type { EvacuationMetrics } from '../api/types'
 import { useData } from '../data'
 import { cap, fullTime, timeAgo } from '../lib/format'
-import { SEV_TONE, isOpenHelp, needsAction } from '../lib/ops'
-import { REQUIREMENTS, REQ_LABEL, km, useEvacuationPreview } from '../lib/evac'
+import { SEV_TONE, isOpenHelp, needsAction, reportLink } from '../lib/ops'
+import { REQUIREMENTS, REQ_LABEL, canonicalRequirement, km, needTotals, requirementLabel, useEvacuationPreview } from '../lib/evac'
+import {
+  COMPATIBILITY_MISMATCH_LABEL,
+  formatDeficits,
+  placementTally,
+  resourceDeficitRows,
+} from '../lib/outcomes'
 import ReportActions from '../components/ReportActions'
 import { Empty } from '../components/ui'
 import { useHurricanePhase } from '../components/HurricaneDialogs'
@@ -19,6 +25,20 @@ const REF_LINK: Record<string, (id: string) => string> = {
 
 const n = (v: number) => v.toLocaleString()
 const pct = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 100) : 0)
+
+// The headline placement figure is the confirmed count the backend reports,
+// never households minus compatibility mismatches. An absent outcome map is
+// unknown, not "everyone confirmed".
+function confirmedStat(m: EvacuationMetrics | null | undefined) {
+  if (!m) return { value: '—', tone: undefined as 'good' | 'bad' | undefined }
+  const tally = placementTally(m)
+  if (!tally.reported) return { value: 'Unknown', sub: 'placement outcomes not reported', tone: undefined }
+  return {
+    value: n(tally.confirmed ?? 0),
+    sub: `of ${n(m.households)} households · ${n(tally.provisional ?? 0)} provisional · ${n(tally.requiresIntervention ?? 0)} need intervention`,
+    tone: (tally.requiresIntervention ?? 0) > 0 ? 'bad' as const : (tally.confirmed ?? 0) === m.households ? 'good' as const : undefined,
+  }
+}
 
 // The status center: no map (that lives on Operations map), just headline figures and charts. The
 // header shows the hurricane status. Peace shows readiness; an active hurricane shows the published assignments.
@@ -40,6 +60,10 @@ export default function CommandCenter() {
   }, [phase, shelterKey, reload])
 
   const m = preview?.personalized
+  const confirmed = confirmedStat(m)
+  // People in the plan come from the shelter loads, which is the same figure the
+  // load chart shows. They are planned placements, not confirmed arrivals.
+  const assignedPeople = m ? m.shelters.reduce((total, shelter) => total + shelter.people, 0) : null
   const helpOpen = d.reports.filter(isOpenHelp).length
   const queue = useMemo(() => needsAction(d.alerts, d.reports), [d.alerts, d.reports])
   const recent = [...d.updates].sort((a, b) => (b.published_at || '').localeCompare(a.published_at || '')).slice(0, 4)
@@ -47,9 +71,9 @@ export default function CommandCenter() {
   const openShelters = d.shelters.filter((s) => s.status !== 'closed')
   const capacity = openShelters.reduce((t, s) => t + s.capacity.total_people, 0)
   const chartState = error ? `Charts could not be loaded: ${error}` : !m ? (loading ? 'Loading…' : 'No data yet.') : null
-  const loadTitle = active ? 'Shelter occupancy' : peace ? 'Planned shelter load' : 'Shelter load'
+  const loadTitle = active ? 'Shelter load in the Haven plan' : peace ? 'Planned shelter load' : 'Shelter load'
   const loadSub = active
-    ? 'People assigned to each shelter, against its capacity'
+    ? 'Planned placements at each shelter against its capacity. Not confirmed arrivals.'
     : peace
       ? 'Where households would go if an evacuation were ordered now'
       : 'Last known load while hurricane status is unavailable'
@@ -65,18 +89,16 @@ export default function CommandCenter() {
       <div className="hx-stats" aria-label="Key figures">
         {active ? (
           <>
-            <Stat label="People assigned to shelters" value={m ? n(m.people) : '—'} sub={`in ${openShelters.length} ${openShelters.length === 1 ? 'shelter' : 'shelters'}`} />
-            <Stat label="Spaces free" value={m ? n(Math.max(0, capacity - m.people)) : '—'} sub={m ? `${pct(m.people, capacity)}% of ${n(capacity)} occupied` : undefined} />
-            <Stat label="Households with every need met" value={m ? `${pct(m.households - m.unmet_households, m.households)}%` : '—'}
-              sub={m ? `${n(m.households - m.unmet_households)} of ${n(m.households)}` : undefined} tone={m && m.unmet_households > 0 ? 'bad' : 'good'} />
+            <Stat label="People placed by the plan" value={assignedPeople != null ? n(assignedPeople) : '—'} sub={`in ${openShelters.length} ${openShelters.length === 1 ? 'shelter' : 'shelters'} · planned, not arrivals`} />
+            <Stat label="Spaces planned free" value={assignedPeople != null ? n(Math.max(0, capacity - assignedPeople)) : '—'} sub={assignedPeople != null ? `${pct(assignedPeople, capacity)}% of ${n(capacity)} planned` : undefined} />
+            <Stat label="Confirmed placements" value={confirmed.value} sub={confirmed.sub} tone={confirmed.tone} />
             <Stat label="Open help requests" value={n(helpOpen)} sub={`of ${n(d.reports.length)} reports`} tone={helpOpen > 0 ? 'bad' : undefined} to="/comms/reports" />
           </>
         ) : peace ? (
           <>
             <Stat label="Shelters on standby" value={n(openShelters.length)} sub={`${n(capacity)} spaces ready`} tone="good" />
             <Stat label="Households registered" value={m ? n(m.households) : '—'} sub={m ? `${n(m.people)} people` : undefined} to="/families" />
-            <Stat label="Plans ready, every need met" value={m ? n(m.households - m.unmet_households) : '—'} sub={m ? `of ${n(m.households)} households` : undefined}
-              tone={m && m.unmet_households > 0 ? 'bad' : 'good'} />
+            <Stat label="Confirmed placements" value={confirmed.value} sub={confirmed.sub} tone={confirmed.tone} />
             <Stat label="Households with care needs on file" value={m ? n(m.households_with_needs) : '—'} sub="medical, access, pets, children or care" />
           </>
         ) : (
@@ -90,6 +112,8 @@ export default function CommandCenter() {
         )}
       </div>
 
+      {m && <PlacementOutcomesPanel metrics={m} />}
+
       <div className="hx-cc-charts">
         <section className="hx-panel hx-chart" aria-label={loadTitle}>
           <ChartHead title={loadTitle} sub={loadSub} />
@@ -97,46 +121,45 @@ export default function CommandCenter() {
         </section>
 
         <section className="hx-panel hx-chart" aria-label="Needs coverage">
-          <ChartHead title="Needs coverage" sub="Households with each need, and whether their shelter supports it" />
+          <ChartHead title="Needs coverage" sub="Households with each listed need, and whether their assigned shelter is compatible" />
           {chartState ? <p className="muted">{chartState}</p> : m && <NeedsCoverage metrics={m} />}
         </section>
 
         <section className="hx-panel hx-chart" aria-label="Haven compared with nearest-shelter routing">
           <ChartHead title="Haven vs nearest shelter" sub="The same households and shelters, routed two ways"
-            action={<Link to="/evacuation-preview">Open preview <ArrowRight size={13} /></Link>} />
+            action={<Link to="/evacuation-preview">Compare plans <ArrowRight size={13} /></Link>} />
           {chartState ? <p className="muted">{chartState}</p> : preview && <Comparison haven={preview.personalized} nearest={preview.naive} />}
         </section>
       </div>
 
-      <div className={`hx-cc-feeds ${active ? 'three' : ''}`}>
-        {active && (
-          <section className="hx-panel hx-feed">
-            <div className="hx-panel-title"><h2>Needs action</h2><Link to="/alerts">All alerts <ArrowRight size={13} /></Link></div>
-            {d.errors.alerts ? <p className="muted">Alerts could not be loaded.</p>
-              : !d.alerts ? <p className="muted">Loading alerts…</p>
-                : queue.length === 0 ? <Empty>Nothing needs action right now.</Empty> : (
-                  <ul className="hx-queue">
-                    {queue.slice(0, 6).map((q) => (
-                      <li key={q.key} className={`k-${q.kind}`}>
-                        <div>
-                          <div className="t">{q.title}</div>
-                          <div className="m">
-                            <span title={fullTime(q.when)}>{q.label}{q.when ? `, ${timeAgo(q.when)}` : ''}</span>
-                            <span className="acts">
-                              {q.shelterId && <Link className="btn btn-sm" to={`/map?shelter=${encodeURIComponent(q.shelterId)}`}>Show shelter</Link>}
-                              {q.reportId && <Link className="btn btn-sm" to={`/map?report=${encodeURIComponent(q.reportId)}`}>Show on map</Link>}
-                              {q.familyId && <Link className="btn btn-sm" to={`/families/${encodeURIComponent(q.familyId)}`}>View family</Link>}
-                              {q.report && <ReportActions report={q.report} compact />}
-                            </span>
-                          </div>
+      <div className="hx-cc-feeds three">
+        <section className="hx-panel hx-feed">
+          <div className="hx-panel-title"><h2>Needs action</h2><Link to="/alerts">All alerts <ArrowRight size={13} /></Link></div>
+          {d.errors.alerts ? <p className="muted">Alerts could not be loaded.</p>
+            : !d.alerts ? <p className="muted">Loading alerts…</p>
+              : queue.length === 0 ? <Empty>Nothing needs action right now.</Empty> : (
+                <ul className="hx-queue">
+                  {queue.slice(0, 6).map((q) => (
+                    <li key={q.key} className={`k-${q.kind}`}>
+                      <div>
+                        <div className="t">{q.title}</div>
+                        <div className="m">
+                          <span title={fullTime(q.when)}>{q.label}{q.when ? `, ${timeAgo(q.when)}` : ''}</span>
+                          <span className="acts">
+                            {q.report && <Link className="btn btn-sm" to={reportLink(q.report.id)}>Open report</Link>}
+                            {q.shelterId && <Link className="btn btn-sm" to={`/map?shelter=${encodeURIComponent(q.shelterId)}`}>Show shelter</Link>}
+                            {q.reportId && <Link className="btn btn-sm" to={`/map?report=${encodeURIComponent(q.reportId)}`}>Show on map</Link>}
+                            {q.familyId && <Link className="btn btn-sm" to={`/families/${encodeURIComponent(q.familyId)}`}>View family</Link>}
+                            {q.report && <ReportActions report={q.report} compact />}
+                          </span>
                         </div>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-            {queue.length > 6 && <p className="small muted" style={{ marginTop: 8 }}>{queue.length - 6} more in Alerts and Family reports.</p>}
-          </section>
-        )}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+          {queue.length > 6 && <p className="small muted" style={{ marginTop: 8 }}>{queue.length - 6} more in Alerts and Family reports.</p>}
+        </section>
 
         <section className="hx-panel hx-feed">
           <div className="hx-panel-title"><h2>Recent broadcasts</h2><Link to="/comms/broadcasts">All broadcasts <ArrowRight size={13} /></Link></div>
@@ -210,7 +233,7 @@ function ShelterLoad({ metrics }: { metrics: EvacuationMetrics }) {
         const level = s.people > s.total_people ? 'over' : ratio > 0.9 ? 'high' : 'ok'
         const text = `${n(s.people)} / ${n(s.total_people)}${s.people_over_capacity ? ` · ${n(s.people_over_capacity)} over` : ` · ${pct(s.people, s.total_people)}%`}`
         return (
-          <li key={s.shelter_id} title={`${s.name}: ${n(s.people)} people assigned, capacity ${n(s.total_people)}`}>
+          <li key={s.shelter_id} title={`${s.name}: ${n(s.people)} people planned, capacity ${n(s.total_people)}`}>
             <span className="lbl">{s.name}</span>
             <span className="plot">
               <i className="track" style={{ width: `${(s.total_people / max) * 100}%` }} />
@@ -225,36 +248,82 @@ function ShelterLoad({ metrics }: { metrics: EvacuationMetrics }) {
 }
 
 // Stacked bar per need: met (green) then unmet (red), with the counts written out beside it.
+// Alias spellings are folded onto canonical supports, so wheelchair access is one row.
 function NeedsCoverage({ metrics }: { metrics: EvacuationMetrics }) {
-  const rows = REQUIREMENTS.map((r) => metrics.needs.find((x) => x.requirement === r)).filter((x): x is NonNullable<typeof x> => !!x && x.households > 0)
+  const totals = needTotals(metrics)
+  const order = [...REQUIREMENTS, ...Array.from(totals.keys()).filter((key) => !REQUIREMENTS.includes(key))]
+  const rows = order
+    .map((requirement) => ({ requirement, ...(totals.get(requirement) ?? { households: 0, unmet_households: 0 }) }))
+    .filter((row) => row.households > 0)
   if (!rows.length) return <Empty>No household has a listed need.</Empty>
   const max = Math.max(...rows.map((r) => r.households))
   return (
     <>
-      <div className="hx-legend" aria-hidden="true"><span><i className="sw met" />Supported</span><span><i className="sw unmet" />Not supported</span></div>
+      <div className="hx-legend" aria-hidden="true"><span><i className="sw met" />Compatible</span><span><i className="sw unmet" />Not compatible</span></div>
       <ul className="hx-bars">
         {rows.map((r) => {
           const met = r.households - r.unmet_households
+          const label = REQ_LABEL[canonicalRequirement(r.requirement)] ?? requirementLabel(r.requirement)
           return (
-            <li key={r.requirement} title={`${REQ_LABEL[r.requirement]}: ${n(met)} supported, ${n(r.unmet_households)} not supported`}>
-              <span className="lbl">{REQ_LABEL[r.requirement]}</span>
+            <li key={r.requirement} title={`${label}: ${n(met)} compatible, ${n(r.unmet_households)} not compatible`}>
+              <span className="lbl">{label}</span>
               <span className="plot stack">
                 {met > 0 && <i className="seg met" style={{ width: `${(met / max) * 100}%` }} />}
                 {r.unmet_households > 0 && <i className="seg unmet" style={{ width: `${(r.unmet_households / max) * 100}%` }} />}
               </span>
-              <span className={`val ${r.unmet_households ? 'tone-bad' : ''}`}>{r.unmet_households ? `${n(r.unmet_households)} not supported` : `${n(met)} / ${n(r.households)}`}</span>
+              <span className={`val ${r.unmet_households ? 'tone-bad' : ''}`}>{r.unmet_households ? `${n(r.unmet_households)} not compatible` : `${n(met)} / ${n(r.households)}`}</span>
             </li>
           )
         })}
       </ul>
+      <p className="small muted" style={{ marginTop: 8 }}>These are household compatibility mismatches, not an all-needs-met measure. Aggregate resource shortages are shown under placement outcomes.</p>
     </>
+  )
+}
+
+// Three separate totals plus the quantified resource units. Nothing here is
+// added to the compatibility-mismatch count, so a household is counted once.
+function PlacementOutcomesPanel({ metrics }: { metrics: EvacuationMetrics }) {
+  const tally = placementTally(metrics)
+  const deficits = resourceDeficitRows(metrics)
+  const total = tally.total || 1
+  const rows = [
+    { key: 'confirmed', label: 'Confirmed', value: tally.confirmed ?? 0, level: 'lvl-ok' },
+    { key: 'provisional', label: 'Provisional', value: tally.provisional ?? 0, level: 'lvl-high' },
+    { key: 'intervention', label: 'Requires intervention', value: tally.requiresIntervention ?? 0, level: 'lvl-over' },
+  ]
+  return (
+    <section className="hx-panel" aria-label="Placement outcomes" style={{ marginTop: 14 }}>
+      <div className="hx-panel-title">
+        <h2>Placement outcomes</h2>
+        <span className="small muted">Each household counted once</span>
+      </div>
+      {tally.reported ? (
+        <ul className="hx-bars tight" aria-label="Households by placement outcome">
+          {rows.map((row) => (
+            <li key={row.key} title={`${row.label}: ${n(row.value)} of ${n(tally.total ?? 0)} households`}>
+              <span className="lbl">{row.label}</span>
+              <span className="plot"><i className={`fill ${row.level}`} style={{ width: `${(row.value / total) * 100}%` }} /></span>
+              <span className={`val ${row.key === 'intervention' && row.value > 0 ? 'tone-bad' : ''}`}>{n(row.value)}</span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="muted">Placement outcomes are unknown: the preview did not report them.</p>
+      )}
+      <p className="small" style={{ marginTop: 8 }}>
+        <span className="muted">Quantified resource deficits: </span>
+        {formatDeficits(deficits)}
+      </p>
+      <p className="small muted">Resource deficits are units, not households, and are not added to the outcome counts.</p>
+    </section>
   )
 }
 
 // Paired bars per measure, each pair on its own scale. Travel is shown as a trade-off, not a score.
 function Comparison({ haven, nearest }: { haven: EvacuationMetrics; nearest: EvacuationMetrics }) {
   const groups: { label: string; a: number; b: number; fmt: (v: number) => string }[] = [
-    { label: 'Households with unmet needs', a: haven.unmet_households, b: nearest.unmet_households, fmt: n },
+    { label: COMPATIBILITY_MISMATCH_LABEL, a: haven.unmet_households, b: nearest.unmet_households, fmt: n },
     { label: 'People over shelter capacity', a: haven.people_over_capacity, b: nearest.people_over_capacity, fmt: n },
     { label: 'Average travel', a: haven.travel.mean_km ?? 0, b: nearest.travel.mean_km ?? 0, fmt: (v) => km(v) },
   ]

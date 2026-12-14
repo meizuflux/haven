@@ -209,7 +209,19 @@ def test_demo_reads_exclude_same_disaster_records_from_the_application_database(
         assert client.get("/api/demo/families/introduced_family").status_code == 404
         assert after["preview"]["personalized"]["households"] == 1000
         assert after["preview"]["naive"]["households"] == 1000
-        assert after["preview"]["naive"]["unmet_households"] == 450
+        # Structured needs add capability mismatches to the nearest-shelter
+        # baseline, while the personalized plan still reports the real pet
+        # shortage instead of hiding it behind a lower inventory.
+        assert after["preview"]["naive"]["unmet_households"] == 535
+        personalized = after["preview"]["personalized"]
+        assert personalized["resource_deficits"]["pet_spaces"] == 154
+        assert personalized["placement_outcomes"] == {
+            "confirmed": 534,
+            "provisional": 241,
+            "requires_intervention": 225,
+        }
+        assert personalized["placement_reasons"]["pet_spaces_shortage"] == 225
+        assert personalized["placement_reasons"]["pickup_pending"] == 304
         assert all(
             entry.get("family_id") != "introduced_family" for entry in after["alerts"]["alerts"]
         )

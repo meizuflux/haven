@@ -2,18 +2,26 @@
 
 Litestar REST API backed by async APSW/SQLite, managed with [uv](https://docs.astral.sh/uv/).
 
+Python 3.14 is the only supported runtime. `pyproject.toml` declares `>=3.14,<3.15`, `.python-version`
+selects 3.14 for uv, and `uv.lock` is committed. The suite is not validated on older interpreters;
+Python 3.13.5 previously failed to import `apsw.AsyncConnection` in `auth.py`.
+
 ```sh
 cd backend
-uv sync
+UV_PYTHON=3.14 uv sync --locked
 just dev
 ```
+
+The CI workflow in `.github/workflows/backend.yml` performs a clean locked install, seeds the
+disposable demo database, starts the API and checks `/health` plus the anonymous demo bootstrap,
+then runs the test suite on Python 3.14.
 
 Run the development checks with `just check`. The individual recipes are `just lint`,
 `just format-check`, `just typecheck`, and `just test`; use `just format` to apply Ruff formatting.
 
 The API listens on `http://127.0.0.1:8000`. Check `GET /health` or visit `/schema` for Swagger UI or `/schema/openapi.json` for the generated OpenAPI document. The Swagger UI loads its assets from a CDN and needs internet access. Run tests with `just test`.
 
-Use `just prod` to run without reload (configure `HOST`, `PORT`, and `WEB_CONCURRENCY` through environment variables). Run `just schema` to create missing tables without starting the server. Run `just` to list all recipes.
+Use `just prod` to run without reload (configure `HOST`, `PORT`, and `WEB_CONCURRENCY` through environment variables). Keep `WEB_CONCURRENCY=1` when serving the anonymous demo: session copies and their locks are process-local. Run `just schema` to create missing tables without starting the server. Run `just` to list all recipes.
 
 Database operations use APSW’s async interface. Password hashing runs off the event loop.
 
@@ -33,11 +41,61 @@ Existing accounts created with the earlier scrypt implementation cannot sign in;
 
 With the API stopped, run `just demo-data` to delete and recreate the configured SQLite database (`DATABASE_PATH`, default `disaster_response.sqlite3`). Set `DEMO_DATABASE_PATH` to seed a dedicated disposable demo file instead; the recipe uses that path as the seed target while the application database stays separate. Every run starts fresh, discarding all existing records, edits, accounts, and sessions. The command creates a family account (`family@family.com`, password `family`) and a government operator (`gov@gov.com`, password `gov`). These fixed passwords are for the disposable local demo only. Restart the API and sign in.
 
-The anonymous browser demo reads only `/api/demo/...`. Those routes open `DEMO_DATABASE_PATH` read-only and fail closed with `404 demo_not_configured` when it is unset, not a regular SQLite file, or lacks the `demo_seed` marker written by `just demo-data`/`just demo-seed`; they never fall back to `DATABASE_PATH`. This isolates the published collections, details, plans, reports, activity, alerts, shelters, updates, hurricane status, and evacuation preview from records in the application database, even when both use the `golden_gate_hurricane` ID. `just demo-seed` seeds a separate local `demo.sqlite3` file by default, and `just demo-dev` runs the development server with `DATABASE_PATH=disaster_response.sqlite3` and `DEMO_DATABASE_PATH=demo.sqlite3`.
+The anonymous public preview reads only `/api/demo/...`. Those routes open `DEMO_DATABASE_PATH` read-only and fail closed with `404 demo_not_configured` when it is unset, not a regular SQLite file, or lacks the `demo_seed` marker written by `just demo-data`/`just demo-seed`; they never fall back to `DATABASE_PATH`. This isolates the published collections, details, plans, reports, activity, alerts, shelters, updates, hurricane status, and evacuation preview from records in the application database, even when both use the `golden_gate_hurricane` ID. The protected `/api/demo/operator/...` and `/api/demo/resident/...` namespaces read and write a per-browser copy of that verified seed. `just demo-seed` seeds a separate local `demo.sqlite3` file by default, and `just demo-dev` runs the development server with `DATABASE_PATH=disaster_response.sqlite3` and `DEMO_DATABASE_PATH=demo.sqlite3`.
+
+### Anonymous demo sessions
+
+The interactive demo is server-scoped, not a browser overlay. A browser profile receives one
+opaque `haven_demo_session` cookie from `POST /api/demo/session` (bodyless; `204`). The cookie is
+`HttpOnly`, `SameSite=Lax`, `Path=/`, has a bounded `Max-Age`, and is `Secure` when the request is
+HTTPS. Sending the same cookie again resumes that browser profile's copy; refresh and same-profile
+tabs therefore share one scenario. `POST /api/demo/session/reset` replaces only that session's copy
+with a fresh seed snapshot. Missing or expired cookies receive `401 unauthorized`; there is no
+fallback to the application database.
+
+Every demo mutation, including the session bootstrap and reset, must send `X-Haven-Demo: 1`. A
+present `Sec-Fetch-Site` must be `same-origin` or `none`; otherwise, when `Origin` is present it must
+match the request's own scheme and `Host`. This stays compatible with a development proxy that
+rewrites `Host` while keeping the browser's first-party classification. The demo must be served from the same origin as the
+dashboard and resident web builds so the cookie and custom header are first-party. Run one API
+worker: the session registry and its locks are process-local.
+
+| Method and path | Session | Behavior |
+| --- | --- | --- |
+| `GET /api/demo/...` | Not required | Immutable, read-only preview used by the landing page. |
+| `POST /api/demo/session` | Optional | Create or resume this profile's isolated copy. |
+| `POST /api/demo/session/reset` | Required | Replace only this profile's copy. |
+| `/api/demo/operator/...` | Required | Operator identity against the session copy. |
+| `/api/demo/resident/...` | Required | Household identity restricted to `family_0062`, including its reports and current hurricane status. |
+
+Snapshots are created with SQLite's online backup API from `DEMO_DATABASE_PATH` opened read-only.
+The seed must contain the `demo_seed` marker for `golden_gate_hurricane` at the expected
+`seed_version`; a missing, outdated, aliased, or invalid seed fails closed with
+`404 demo_not_configured`. The seed is never written. Each session copy is private (`0700`
+directory, `0600` file) and is used for reads, writes and allocation in that request.
+
+Settings:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DEMO_DATABASE_PATH` | unset | Immutable seed for the public demo. Required for any demo session. |
+| `DEMO_SESSION_DIR` | `$TMPDIR/haven-demo-sessions-<uid>` | Dedicated storage root. Each process writes only below its private `instance-<pid>-<token>` child. |
+| `DEMO_SESSION_IDLE_SECONDS` | `3600` | Idle lifetime before a copy is discarded. |
+| `DEMO_SESSION_MAX` | `32` | Maximum live copies; further visitors receive `503 demo_busy`. |
+
+Every process creates a private owner-only `instance-<pid>-<token>` directory below
+`DEMO_SESSION_DIR`, records its PID and process start time in an instance marker, and writes all
+of its disposable copies inside it. On startup it removes only its own previous snapshots and, in
+a bounded pass, instance trees whose marker proves the owning Haven process is gone (PID reuse is
+detected with the recorded start time). Live servers and any unrecognized directories, including
+unrelated `session-*` entries, are left untouched. Idle copies still expire after
+`DEMO_SESSION_IDLE_SECONDS`. Never point `DEMO_SESSION_DIR` at a directory that contains the seed
+or application database; startup refuses that configuration. The registry, locks and cleanup are
+process-local, so keep one API worker as described above.
 
 The script creates a fictional active hurricane in **Golden Gate Estates, Naples**, 1,000 synthetic households at distinct real houses, nine simulated shelter hubs at public school and community sites, allocated plans, and an official demo update. Synthetic family accounts cannot sign in. The demo family account (`family@family.com`) owns one extra household (`demo_family_resident`: 2 adults, 1 child, a pet, insulin, a wheelchair-accessible entrance need, no car) placed where the nearest shelter has no medical staff, so nearest-shelter routing fails it and Haven's plan does not; register a new account to exercise profile creation independently. The household characteristics, shelter operations, capacities, capabilities, and supplies are fictional; these records do not describe actual residents or current shelter availability.
 
-Household profiles use a repeatable random sample (seed 42), shuffled across the house locations. Sizes range from one to eight people, including single adults, single parents, couples, families with children, and larger households. Car access, pets, medication urgency, accessibility needs, and other care needs vary across profiles, with specific notes about dogs/cats, prescription refills, walkers/wheelchairs, infant supplies, allergies, and power-dependent equipment. Guaranteed examples include a four-person household with a car and dog, and a single adult without a car who needs mobility and medication assistance. The distribution is designed for demo coverage rather than population estimates; seeding generates current plans for every household.
+Household profiles use a repeatable random sample (seed 42), shuffled across the house locations. Sizes range from one to eight people, including single adults, single parents, couples, families with children, and larger households. Car access, pets, medication urgency, accessibility needs, and other care needs vary across profiles, with specific notes about dogs/cats, prescription refills, walkers/wheelchairs, infant supplies, allergies, and power-dependent equipment. Structured mobility, step-free access, equipment power, refrigeration, pickup need, and pet counts come from a separate deterministic stream, while shelter support counts are explicit finite fixture values rather than values inferred from labels or prose. Guaranteed examples include a four-person household with a car and dog, a single adult without a car who needs mobility and medication assistance, and a multi-need wheelchair household. The distribution is designed for demo coverage rather than population estimates; seeding generates current plans for every household.
 
 House locations come from Collier County's current single-family address points on Estates roads. Every selected point was checked to intersect a distinct 2025 building footprint. Nearby campuses are consolidated into Palmetto Ridge/Corkscrew and Cypress Palm/Sabal Palm hubs; Big Cypress and Max Hasse share a community hub. Estates Elementary is retained. Five additional destinations are Big Corkscrew Island Regional Park, Estates Branch Library, Palmetto Elementary, Bear Creek Elementary, and Greater Naples Fire Rescue Station 74. Coordinates come from county address points, with facility references recorded per hub. These public locations are simulated destinations for the exercise, not confirmed operational shelters. The fixture and its source links are in [`src/haven/data/golden_gate_estates.json`](src/haven/data/golden_gate_estates.json). Seeding works offline. To deliberately refresh the source snapshot, run `python scripts/refresh_demo_locations.py` with network access; review the resulting fixture before committing it.
 
@@ -56,6 +114,7 @@ CORS allows all origins by default; set `CORS_ORIGINS` to a comma-separated list
 | GET | `/disasters/{disaster_id}/plans` | List latest family plans for a disaster (operator only; paginated). |
 | POST | `/families` | Create the signed-in family's profile (one per account). |
 | GET, PATCH | `/families/{family_id}` | Read or merge changes into a family profile. |
+| GET | `/families/{family_id}/reports` | List that household's reports, newest first (family owner or operator only). |
 | GET | `/shelters?disaster_id=...` | List shelters for a disaster. |
 | POST | `/shelters` | Create a shelter as an operator. |
 | PATCH | `/shelters/{shelter_id}` | Merge shelter changes as an operator. |
@@ -64,13 +123,16 @@ CORS allows all origins by default; set `CORS_ORIGINS` to a comma-separated list
 | GET, POST | `/disasters/{disaster_id}/updates` | Read official updates or publish one as an operator. |
 | POST | `/disasters/{disaster_id}/updates/preview` | Count family profiles currently matching an update target (operator only). |
 | POST | `/families/{family_id}/reports` | Submit an idempotent family report. |
+| GET | `/families/{family_id}/reports` | List this household's reports (owner or operator). |
 | GET | `/disasters/{disaster_id}/reports` | List family reports as an operator. |
 | PATCH | `/reports/{report_id}` | Set a report's `status` to `received`, `acknowledged` or `resolved` (operator only). Each change is recorded in the activity timeline. |
 | GET | `/disasters/{disaster_id}/activity` | Operator timeline of recorded actions, newest first; optional `limit` (1–1000, default 50). |
 
 Family and plan listings accept `limit` (1–1000, default 100) and `offset` (default 0), and return `total`, `limit`, and `offset`. Shelter listings include resource availability labels, capabilities, and capacity; these describe shelter readiness and are not an inventory tracker or resource request system.
 
-PATCH requests merge supplied nested fields, preserving omitted fields. Nullable notes may be cleared with `null`. Coordinates, counts, capacities, and enumerated values are validated. Errors use `{"error":{"code":"...","message":"..."}}` consistently.
+Family `needs` may also carry structured planning inputs: `mobility` (`independent`, `assisted`, `wheelchair`), `step_free_access`, `equipment_power`, `refrigeration`, `pickup_required`, and `pet_count`. For the new fields, `null` means unknown, `false` means the support is not needed, and `true` means it is required; `pet_count` is an explicit nonnegative count and the legacy `pets` boolean remains for older consumers. Shelter `capacity` may carry finite `accessible_spaces`, `powered_spaces`, `refrigerated_spaces`, and `pet_spaces` counts; `null` is unknown and must not be read as zero. These keys are additive inside existing JSON documents, so older profiles and shelters keep their original shape. See [`docs/synthetic-household-assumptions.md`](../docs/synthetic-household-assumptions.md) for the fixture assumptions and demand interpretation.
+
+PATCH requests merge supplied nested fields, preserving omitted fields. Nullable notes may be cleared with `null`. Coordinates, counts, capacities, and enumerated values are validated. The structured yes/no fields accept only JSON booleans or `null`. Errors use `{"error":{"code":"...","message":"..."}}` consistently.
 
 Official updates can target the families currently assigned to a shelter by adding
 `"target": {"type": "shelter", "shelter_id": "shelter_..."}` when publishing.

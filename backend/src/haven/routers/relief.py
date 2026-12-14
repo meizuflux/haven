@@ -10,9 +10,16 @@ from litestar import Request, Router, get, patch, post
 from litestar.params import FromPath, FromQuery, JSONBody
 
 from haven.activity import record_activity
-from haven.allocation import recompute_disasters, set_shelter_allocation_budget
-from haven.api_common import error, require_disaster
-from haven.auth import AuthenticatedUser, get_authenticated_user, now, operator_guard, timestamp
+from haven.allocation import planning_active, recompute_after_edit, set_shelter_allocation_budget
+from haven.api_common import error, family_id_for_user, require_disaster
+from haven.auth import (
+    AuthenticatedUser,
+    get_authenticated_user,
+    now,
+    operator_guard,
+    optional_authenticated_user,
+    timestamp,
+)
 from haven.db import connect
 from haven.openapi import (
     BEARER,
@@ -52,11 +59,19 @@ class LocationPatch(msgspec.Struct, forbid_unknown_fields=True):
 class Capacity(msgspec.Struct, forbid_unknown_fields=True):
     total_people: NonNegative
     available_people: NonNegative
+    accessible_spaces: NonNegative | None = None
+    powered_spaces: NonNegative | None = None
+    refrigerated_spaces: NonNegative | None = None
+    pet_spaces: NonNegative | None = None
 
 
 class CapacityPatch(msgspec.Struct, forbid_unknown_fields=True):
     total_people: NonNegative | msgspec.UnsetType = msgspec.UNSET
     available_people: NonNegative | msgspec.UnsetType = msgspec.UNSET
+    accessible_spaces: NonNegative | None | msgspec.UnsetType = msgspec.UNSET
+    powered_spaces: NonNegative | None | msgspec.UnsetType = msgspec.UNSET
+    refrigerated_spaces: NonNegative | None | msgspec.UnsetType = msgspec.UNSET
+    pet_spaces: NonNegative | None | msgspec.UnsetType = msgspec.UNSET
 
 
 class Capabilities(msgspec.Struct, forbid_unknown_fields=True):
@@ -261,7 +276,7 @@ async def create_shelter(data: JSONBody[ShelterCreate], request: Request) -> She
                     shelter["updated_at"],
                 ),
             )
-            await recompute_disasters(connection, (data.disaster_id,))
+            await recompute_after_edit(connection, (data.disaster_id,))
             await record_activity(
                 connection,
                 disaster_id=data.disaster_id,
@@ -343,6 +358,16 @@ async def update_shelter(
             current = {key: shelter_data[key] for key in original}
             if current != original:
                 old_disaster_id = original["disaster_id"]
+                if shelter["disaster_id"] != old_disaster_id and (
+                    await planning_active(connection, old_disaster_id)
+                    or await planning_active(connection, shelter["disaster_id"])
+                ):
+                    error(
+                        409,
+                        "active_disaster_move",
+                        "A shelter cannot move between disasters while either operation is "
+                        "active. End the evacuation before moving it.",
+                    )
                 shelter["updated_at"] = timestamp(now())
                 await connection.execute(
                     "UPDATE shelters SET disaster_id = ?, name = ?, address = ?, latitude = ?, longitude = ?, "
@@ -366,7 +391,7 @@ async def update_shelter(
                     and requested_available != original["capacity"]["available_people"]
                 ):
                     await set_shelter_allocation_budget(connection, shelter_id, requested_available)
-                await recompute_disasters(
+                await recompute_after_edit(
                     connection, sorted({old_disaster_id, shelter["disaster_id"]})
                 )
                 await record_activity(
@@ -396,22 +421,23 @@ async def update_shelter(
 async def list_updates(disaster_id: FromPath[str], request: Request) -> UpdateList:
     """Public updates are visible to everyone; targeted updates require a matching family."""
     async with connect() as connection:
-        return await updates_for(connection, disaster_id, request.user)
+        return await updates_for(connection, disaster_id, optional_authenticated_user(request))
 
 
 async def updates_for(connection, disaster_id: str, user=None) -> UpdateList:
     await require_disaster(connection, disaster_id)
     assigned_shelter = None
     if isinstance(user, AuthenticatedUser) and user.role == "family":
-        assigned_shelter = await (
-            await connection.execute(
-                "SELECT s.id FROM families f "
-                "JOIN current_assignments a ON a.family_id = f.id "
-                "JOIN shelters s ON s.id = a.shelter_id AND s.disaster_id = f.disaster_id "
-                "WHERE f.owner_user_id = ? AND f.disaster_id = ?",
-                (user.id, disaster_id),
-            )
-        ).fetchone()
+        family_id = await family_id_for_user(connection, user, disaster_id)
+        if family_id is not None:
+            assigned_shelter = await (
+                await connection.execute(
+                    "SELECT s.id FROM current_assignments a "
+                    "JOIN shelters s ON s.id = a.shelter_id AND s.disaster_id = a.disaster_id "
+                    "WHERE a.family_id = ? AND a.disaster_id = ?",
+                    (family_id, disaster_id),
+                )
+            ).fetchone()
     columns = ", ".join("u." + name for name in UPDATE_COLUMNS)
     rows = await (
         await connection.execute(

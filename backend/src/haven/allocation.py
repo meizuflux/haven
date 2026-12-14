@@ -5,6 +5,10 @@ transaction. ``current_assignments`` is the active reservation ledger;
 ``plans`` remains the versioned family-facing history. Shelter
 ``capacity.available_people`` is derived free space, while
 ``shelter_capacity_budgets`` retains the operator-set allocation budget.
+
+Active operations use the workflow helpers in this module and
+:mod:`haven.workflows`: drafts are isolated from the published ledger, and a
+planning edit invalidates a draft instead of silently republishing a new plan.
 """
 
 import asyncio
@@ -17,9 +21,11 @@ from uuid import uuid4
 import apsw
 
 from haven.allocation_policy import (
+    AllocationDiagnostics,
     allocate_disaster,
     compatibility_mismatches,
     household_size,
+    placement_outcomes,
 )
 from haven.auth import now, timestamp
 from haven.openapi import Plan
@@ -32,9 +38,140 @@ from haven.rows import (
     row_mapping,
 )
 
+# Workflow state lives in dedicated tables created on demand. Keeping the
+# definitions here avoids touching the versioned application schema while
+# remaining idempotent for every database that uses the allocation API.
+_DRAFT_TABLE = "allocation_drafts"
+_PUBLISHED_DIAGNOSTICS_TABLE = "allocation_published_diagnostics"
+
 
 def _loads(value: str) -> dict[str, Any]:
     return json.loads(value)
+
+
+async def planning_active(connection: apsw.AsyncConnection, disaster_id: str) -> bool:
+    """Return whether operators have issued an evacuation order for the disaster."""
+    row = await (
+        await connection.execute(
+            "SELECT 1 FROM hurricane_status WHERE disaster_id = ? AND phase = 'active'",
+            (disaster_id,),
+        )
+    ).fetchone()
+    return row is not None
+
+
+async def _ensure_column(
+    connection: apsw.AsyncConnection, table: str, column: str, declaration: str
+) -> None:
+    rows = await (await connection.execute(f"PRAGMA table_info({table})")).fetchall()
+    if column not in {row[1] for row in rows}:
+        await connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+
+
+async def _ensure_workflow_tables(connection: apsw.AsyncConnection) -> None:
+    """Create isolated workflow state without changing the application schema version."""
+    await connection.execute(
+        f"CREATE TABLE IF NOT EXISTS {_DRAFT_TABLE} ("
+        "disaster_id TEXT PRIMARY KEY REFERENCES disasters(id) ON DELETE CASCADE, "
+        "revision TEXT NOT NULL, activation_id TEXT, snapshot_hash TEXT NOT NULL, "
+        "draft_json TEXT NOT NULL, solution_json TEXT, outcomes_json TEXT, "
+        "support_counts_json TEXT, diagnostics_json TEXT, "
+        "invalidated_destinations_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL)"
+    )
+    await connection.execute(
+        f"CREATE TABLE IF NOT EXISTS {_PUBLISHED_DIAGNOSTICS_TABLE} ("
+        "disaster_id TEXT PRIMARY KEY REFERENCES disasters(id) ON DELETE CASCADE, "
+        "revision TEXT NOT NULL, assignment_hash TEXT NOT NULL, "
+        "diagnostics_json TEXT NOT NULL, updated_at TEXT NOT NULL)"
+    )
+    await _ensure_column(connection, _PUBLISHED_DIAGNOSTICS_TABLE, "assignment_hash", "TEXT")
+    await _ensure_column(connection, _DRAFT_TABLE, "activation_id", "TEXT")
+    await _ensure_column(connection, _DRAFT_TABLE, "solution_json", "TEXT")
+    await _ensure_column(connection, _DRAFT_TABLE, "outcomes_json", "TEXT")
+    await _ensure_column(connection, _DRAFT_TABLE, "support_counts_json", "TEXT")
+    await _ensure_column(connection, _DRAFT_TABLE, "diagnostics_json", "TEXT")
+    await _ensure_column(
+        connection, _DRAFT_TABLE, "invalidated_destinations_json", "TEXT NOT NULL DEFAULT '[]'"
+    )
+
+
+async def clear_workflow_state(connection: apsw.AsyncConnection, disaster_id: str) -> None:
+    """Remove draft and diagnostics state for a new or reset operation."""
+    await _ensure_workflow_tables(connection)
+    await connection.execute(f"DELETE FROM {_DRAFT_TABLE} WHERE disaster_id = ?", (disaster_id,))
+    await connection.execute(
+        f"DELETE FROM {_PUBLISHED_DIAGNOSTICS_TABLE} WHERE disaster_id = ?", (disaster_id,)
+    )
+
+
+async def invalidate_allocation_draft(
+    connection: apsw.AsyncConnection, disaster_id: str
+) -> list[str]:
+    """Invalidate a draft after a planning edit and flag its former destinations.
+
+    The published plan and the existing ``current_assignments`` ledger are left
+    untouched. The returned shelter IDs are the former destinations that the
+    edit may have affected, so callers can surface them to an operator.
+    """
+    await _ensure_workflow_tables(connection)
+    row = await (
+        await connection.execute(
+            f"SELECT draft_json, invalidated_destinations_json FROM {_DRAFT_TABLE} "
+            "WHERE disaster_id = ?",
+            (disaster_id,),
+        )
+    ).fetchone()
+    if row is None:
+        return []
+    draft = json.loads(row[0])
+    invalidated = set(json.loads(row[1]))
+    for move in draft.get("moves", []):
+        if move.get("to_shelter_id"):
+            invalidated.add(move["to_shelter_id"])
+    await connection.execute(
+        f"UPDATE {_DRAFT_TABLE} SET snapshot_hash = '', invalidated_destinations_json = ? "
+        "WHERE disaster_id = ?",
+        (json.dumps(sorted(invalidated)), disaster_id),
+    )
+    return sorted(invalidated)
+
+
+async def assignment_fingerprint(connection: apsw.AsyncConnection, disaster_id: str) -> str:
+    """Hash the exact published family-to-shelter ledger for diagnostics freshness."""
+    rows = await (
+        await connection.execute(
+            "SELECT family_id, shelter_id, people FROM current_assignments "
+            "WHERE disaster_id = ? ORDER BY family_id",
+            (disaster_id,),
+        )
+    ).fetchall()
+    canonical = json.dumps([list(row) for row in rows], separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+async def published_diagnostics_for(
+    connection: apsw.AsyncConnection, disaster_id: str
+) -> dict[str, Any] | None:
+    """Return diagnostics only when they describe the currently displayed ledger.
+
+    Read-only demo databases may predate the isolated workflow tables, so a
+    missing table means diagnostics are simply unavailable.
+    """
+    try:
+        row = await (
+            await connection.execute(
+                f"SELECT assignment_hash, diagnostics_json FROM {_PUBLISHED_DIAGNOSTICS_TABLE} "
+                "WHERE disaster_id = ?",
+                (disaster_id,),
+            )
+        ).fetchone()
+    except apsw.Error:
+        return None
+    if row is None:
+        return None
+    if await assignment_fingerprint(connection, disaster_id) != row[0]:
+        return None
+    return cast(dict[str, Any], json.loads(row[1]))
 
 
 async def set_shelter_allocation_budget(
@@ -107,15 +244,64 @@ def _plan(
     *,
     updated_at: str,
     alerts: list[dict[str, Any]],
+    placement_status: str,
+    placement_reasons: list[str],
 ) -> dict[str, Any]:
+    reasons = list(placement_reasons)
+    # A full or otherwise non-open destination never promises space, even if a
+    # caller somehow supplies a confirmed outcome.
+    unresolved = placement_status != "confirmed" or bool(reasons)
+    if selected is not None and selected["status"] != "open":
+        unresolved = True
+        if selected["status"] == "full" and "destination_full" not in reasons:
+            reasons.append("destination_full")
+    if unresolved:
+        code = (
+            "placement_provisional"
+            if placement_status == "provisional" and selected is not None
+            else "placement_requires_intervention"
+        )
+        detail = ", ".join(reasons) if reasons else placement_status
+        alerts = [
+            *alerts,
+            {
+                "code": code,
+                "severity": "warning" if code == "placement_provisional" else "critical",
+                **(
+                    {"shelter_id": selected["id"], "shelter_name": selected["name"]}
+                    if selected
+                    else {}
+                ),
+                "message": (
+                    "This placement is not confirmed. "
+                    f"Placement reasons: {detail}. "
+                    "Do not assume space or that all listed needs will be met; "
+                    "confirm support before traveling."
+                ),
+            },
+        ]
+
     instructions = ["Check official local emergency updates."]
+    pickup_required = bool(family["needs"].get("pickup_required"))
     if selected is None:
         reason = "No open or full shelter is currently listed as a possible destination. Contact emergency management to arrange a safe alternative."
         status = "no_match"
     else:
         mismatch = any(alert["code"] == "shelter_needs_mismatch" for alert in alerts)
         overflow = any(alert["code"] == "shelter_capacity_overflow" for alert in alerts)
-        if mismatch and overflow:
+        if unresolved and placement_status == "provisional":
+            reason = (
+                "This is a provisional destination. Some capacity, resource or transport "
+                "details are unknown, so space and support are not confirmed. Review the "
+                "placement alert and confirm them before traveling."
+            )
+        elif unresolved:
+            reason = (
+                "This is an unresolved destination. Do not assume that space or all of your "
+                "listed needs will be met. Review the placement alert and coordinate support "
+                "before traveling."
+            )
+        elif mismatch and overflow:
             reason = "Assigned to this shelter to provide a destination; review the capacity and needs alerts and coordinate support."
         elif mismatch:
             reason = "This is the best listed destination available, but it may not match all your needs. Review the critical alert."
@@ -124,9 +310,15 @@ def _plan(
         else:
             reason = "Has space for your whole household and matches your listed shelter needs."
         status = "recommended"
-        instructions.insert(
-            0, f"Travel to {selected['name']} if local officials say it is safe to do so."
-        )
+        if unresolved:
+            instructions.insert(
+                0,
+                f"Confirm space and support at {selected['name']} before traveling there.",
+            )
+        else:
+            instructions.insert(
+                0, f"Travel to {selected['name']} if local officials say it is safe to do so."
+            )
         if mismatch:
             instructions.append(
                 "Confirm support for your listed needs at this shelter before traveling."
@@ -134,6 +326,15 @@ def _plan(
         if overflow:
             instructions.append(
                 "This shelter may be over its reported capacity; coordinate overflow support."
+            )
+        if selected["status"] == "full":
+            instructions.append(
+                "This shelter is marked full; do not assume an open space is available."
+            )
+        if pickup_required:
+            instructions.append(
+                "Arrange pickup transportation with the shelter or emergency management; "
+                "pickup is not guaranteed."
             )
         if family["needs"].get("immediate_medication") or family["needs"].get("medical_notes"):
             instructions.append("Bring your medication and any required medical supplies.")
@@ -145,6 +346,7 @@ def _plan(
         "family_id": family["id"],
         "disaster_id": family["disaster_id"],
         "status": status,
+        "placement_status": placement_status,
         "shelter": {
             "id": selected["id"],
             "name": selected["name"],
@@ -248,13 +450,120 @@ def _same_plan(candidate: dict[str, Any], previous: dict[str, Any]) -> bool:
     return all(candidate.get(key) == previous.get(key) for key in candidate if key != "updated_at")
 
 
+def solve_pool(
+    families: list[dict[str, Any]],
+    shelters: list[dict[str, Any]],
+    prior_shelter: dict[str, str | None],
+    *,
+    stable: bool = False,
+    diagnostics: AllocationDiagnostics | None = None,
+) -> tuple[dict[str, dict[str, Any] | None], dict[str, int]]:
+    """Call the solver with reviewed-assignment semantics.
+
+    ``stable`` asks it to prefer previous assignments after requirements and
+    capacity during an active operation. Diagnostics are optional solver
+    evidence; they are persisted with a draft and reused when it is published.
+    """
+    return allocate_disaster(
+        families,
+        shelters,
+        prior_shelter,
+        stable=stable,
+        diagnostics=diagnostics,
+    )
+
+
+async def persist_assignment(
+    connection: apsw.AsyncConnection,
+    disaster_id: str,
+    families: list[dict[str, Any]],
+    shelters: list[dict[str, Any]],
+    assigned: dict[str, dict[str, Any] | None],
+    outcomes: dict[str, dict[str, Any]],
+    *,
+    changed_at: str | None = None,
+) -> dict[str, Plan]:
+    """Persist one reviewed assignment without solving.
+
+    Used by ordinary recomputation and by draft publication. The caller owns
+    the immediate transaction, so reservations, derived free capacity, plans,
+    outcomes and diagnostics commit together.
+    """
+    now_text = changed_at or timestamp(now())
+    await connection.execute(
+        "DELETE FROM current_assignments WHERE disaster_id = ?", (disaster_id,)
+    )
+    remaining_by_shelter = {shelter["id"]: shelter["allocation_budget"] for shelter in shelters}
+    for family in families:
+        selected = assigned[family["id"]]
+        people = household_size(family) if selected else 0
+        if selected is not None:
+            remaining_by_shelter[selected["id"]] -= people
+        await connection.execute(
+            "INSERT INTO current_assignments (family_id, disaster_id, shelter_id, people, updated_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (family["id"], disaster_id, selected["id"] if selected else None, people, now_text),
+        )
+
+    # Keep the existing public capacity field meaningful: free, unreserved
+    # places. The baseline stays in shelter_capacity_budgets.
+    for shelter in shelters:
+        free = remaining_by_shelter[shelter["id"]]
+        capacity = dict(shelter["capacity"])
+        capacity["available_people"] = max(0, min(int(capacity["total_people"]), free))
+        await connection.execute(
+            "UPDATE shelters SET capacity_json = ? WHERE id = ?",
+            (json.dumps(capacity, sort_keys=True), shelter["id"]),
+        )
+
+    # Persist only material changes, preserving plan version and timestamp on
+    # repeated generation or empty/identical updates.
+    result: dict[str, Plan] = {}
+    for family in families:
+        row = await (
+            await connection.execute(
+                "SELECT version, plan_json FROM plans WHERE family_id = ? "
+                "ORDER BY version DESC LIMIT 1",
+                (family["id"],),
+            )
+        ).fetchone()
+        previous = (int(row[0]), _loads(row[1])) if row is not None else None
+        selected = assigned[family["id"]]
+        outcome = outcomes[family["id"]]
+        candidate = _plan(
+            family,
+            selected,
+            updated_at=now_text,
+            alerts=_assignment_alerts(family, selected, remaining_by_shelter),
+            placement_status=outcome["placement_status"],
+            placement_reasons=list(outcome["reasons"]),
+        )
+        if previous and _same_plan(candidate, previous[1]):
+            result[family["id"]] = public_plan(previous[1])
+            continue
+        version = previous[0] + 1 if previous else 1
+        candidate["version"] = version
+        await connection.execute(
+            "INSERT INTO plans (id, family_id, version, plan_json, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (
+                "plan_" + uuid4().hex,
+                family["id"],
+                version,
+                json.dumps(candidate, sort_keys=True),
+                now_text,
+            ),
+        )
+        result[family["id"]] = public_plan(candidate)
+    return result
+
+
 async def recompute_disasters(
     connection: apsw.AsyncConnection,
     disaster_ids: Iterable[str],
     *,
     changed_at: str | None = None,
 ) -> dict[str, Plan]:
-    """Rebuild active assignments and material plan versions for given pools.
+    """Rebuild inactive assignments and material plan versions for given pools.
 
     The caller owns an immediate write transaction. All prior reservations in
     the supplied disasters are read before allocation. All households are
@@ -266,6 +575,9 @@ async def recompute_disasters(
     best clinical/other-needs match is selected with a critical alert.
     A family moved between disasters or shelters cannot consume capacity twice.
     The returned map contains each affected family's current persisted plan.
+
+    Active operations must be reallocated through a reviewed draft instead; see
+    :func:`recompute_after_edit` and :mod:`haven.workflows`.
     """
     ids = sorted(set(disaster_ids))
     if not ids:
@@ -319,92 +631,28 @@ async def recompute_disasters(
         )
         shelters_by_disaster[values["disaster_id"]].append(allocation_shelter_from_row(row, budget))
 
-    latest: dict[str, tuple[int, dict[str, Any]]] = {}
-    for family in [family for pool in families_by_disaster.values() for family in pool]:
-        row = await (
-            await connection.execute(
-                "SELECT version, plan_json FROM plans WHERE family_id = ? ORDER BY version DESC LIMIT 1",
-                (family["id"],),
-            )
-        ).fetchone()
-        if row is not None:
-            latest[family["id"]] = (int(row[0]), _loads(row[1]))
-
-    # Remove the old reservation set for every requested pool before assigning
-    # any of them. Reoptimize each complete pool; this makes multi-disaster
-    # moves atomic and avoids stale use or double reservations.
-    await connection.execute(f"DELETE FROM current_assignments WHERE disaster_id IN ({marks})", ids)
-
-    result: dict[str, Plan] = {}
-    chosen_by_family: dict[str, dict[str, Any] | None] = {}
-    remaining_by_shelter: dict[str, int] = {}
-
+    solved: list[tuple[str, dict[str, dict[str, Any] | None], dict[str, dict[str, Any]]]] = []
     for disaster_id in ids:
         families = families_by_disaster[disaster_id]
         shelters = shelters_by_disaster[disaster_id]
-        assigned, remaining = await asyncio.to_thread(
-            allocate_disaster, families, shelters, prior_shelter
+        assigned, _ = await asyncio.to_thread(solve_pool, families, shelters, prior_shelter)
+        outcomes = placement_outcomes(families, shelters, assigned)
+        solved.append((disaster_id, assigned, outcomes))
+
+    result: dict[str, Plan] = {}
+    await connection.execute(f"DELETE FROM current_assignments WHERE disaster_id IN ({marks})", ids)
+    for disaster_id, assigned, outcomes in solved:
+        result.update(
+            await persist_assignment(
+                connection,
+                disaster_id,
+                families_by_disaster[disaster_id],
+                shelters_by_disaster[disaster_id],
+                assigned,
+                outcomes,
+                changed_at=now_text,
+            )
         )
-        remaining_by_shelter.update(remaining)
-        chosen_by_family.update(assigned)
-
-    # Persist all active reservations as one replacement set.
-    for disaster_id in ids:
-        for family in families_by_disaster[disaster_id]:
-            selected = chosen_by_family[family["id"]]
-            people = household_size(family) if selected else 0
-            await connection.execute(
-                "INSERT INTO current_assignments (family_id, disaster_id, shelter_id, people, updated_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (family["id"], disaster_id, selected["id"] if selected else None, people, now_text),
-            )
-
-    # Keep the existing public capacity field meaningful: free, unreserved
-    # places. The baseline stays in shelter_capacity_budgets.
-    for disaster_id in ids:
-        for shelter in shelters_by_disaster[disaster_id]:
-            free = remaining_by_shelter[shelter["id"]]
-            capacity = dict(shelter["capacity"])
-            capacity["available_people"] = max(0, min(int(capacity["total_people"]), free))
-            await connection.execute(
-                "UPDATE shelters SET capacity_json = ? WHERE id = ?",
-                (json.dumps(capacity, sort_keys=True), shelter["id"]),
-            )
-
-    # Persist only material changes, preserving plan version and timestamp on
-    # repeated generation or empty/identical updates.
-    for disaster_id in ids:
-        shelters = shelters_by_disaster[disaster_id]
-        for family in families_by_disaster[disaster_id]:
-            selected = chosen_by_family[family["id"]]
-            candidate = _plan(
-                family,
-                selected,
-                updated_at=now_text,
-                alerts=_assignment_alerts(
-                    family,
-                    selected,
-                    remaining_by_shelter,
-                ),
-            )
-            previous = latest.get(family["id"])
-            if previous and _same_plan(candidate, previous[1]):
-                result[family["id"]] = public_plan(previous[1])
-                continue
-            version = previous[0] + 1 if previous else 1
-            candidate["version"] = version
-            await connection.execute(
-                "INSERT INTO plans (id, family_id, version, plan_json, updated_at) VALUES (?, ?, ?, ?, ?)",
-                (
-                    "plan_" + uuid4().hex,
-                    family["id"],
-                    version,
-                    json.dumps(candidate, sort_keys=True),
-                    now_text,
-                ),
-            )
-            result[family["id"]] = public_plan(candidate)
-
     return result
 
 
@@ -416,3 +664,30 @@ async def reallocate_disaster(
 ) -> dict[str, Plan]:
     """Single-pool convenience wrapper retained for startup reconciliation."""
     return await recompute_disasters(connection, (disaster_id,), changed_at=changed_at)
+
+
+async def recompute_inactive(
+    connection: apsw.AsyncConnection, disaster_ids: Iterable[str]
+) -> dict[str, Plan]:
+    """Recompute only pools without an active evacuation operation."""
+    ids = sorted(set(disaster_ids))
+    active = {disaster_id for disaster_id in ids if await planning_active(connection, disaster_id)}
+    return await recompute_disasters(
+        connection, (disaster_id for disaster_id in ids if disaster_id not in active)
+    )
+
+
+async def recompute_after_edit(
+    connection: apsw.AsyncConnection, disaster_ids: Iterable[str]
+) -> dict[str, Plan]:
+    """Recompute inactive pools and invalidate drafts for active operations.
+
+    Planning edits must never silently publish new assignments once an
+    evacuation order is active. The published ledger and plans stay untouched;
+    a pending draft is marked stale until an operator creates a new one.
+    """
+    ids = sorted(set(disaster_ids))
+    active = [disaster_id for disaster_id in ids if await planning_active(connection, disaster_id)]
+    for disaster_id in active:
+        await invalidate_allocation_draft(connection, disaster_id)
+    return await recompute_inactive(connection, ids)

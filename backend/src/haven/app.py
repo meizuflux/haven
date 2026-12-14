@@ -13,6 +13,12 @@ from litestar.response import Response
 
 from haven.auth import DatabaseTokenAuthMiddleware
 from haven.db import connect
+from haven.demo_session import (
+    DemoScopeMiddleware,
+    cleanup_demo_sessions,
+    create_demo_session,
+    reset_demo_session,
+)
 from haven.openapi import errors
 from haven.routers.accounts import router as accounts_router
 from haven.routers.activity import router as activity_router
@@ -73,13 +79,40 @@ app = Litestar(
                 activity_router,
                 hurricane_router,
                 demo_read_router,
+                create_demo_session,
+                reset_demo_session,
+                Router(
+                    path="/demo/operator",
+                    route_handlers=[
+                        families_router,
+                        relief_router,
+                        coordination_router,
+                        alerts_router,
+                        activity_router,
+                        hurricane_router,
+                    ],
+                    include_in_schema=False,
+                ),
+                Router(
+                    path="/demo/resident",
+                    route_handlers=[
+                        families_router,
+                        relief_router,
+                        coordination_router,
+                        hurricane_router,
+                    ],
+                    include_in_schema=False,
+                ),
             ],
         ),
     ],
-    on_startup=[initialize_database],
+    on_startup=[initialize_database, cleanup_demo_sessions],
     # Web dashboard and Expo dev servers run on other origins; restrict with CORS_ORIGINS.
     cors_config=CORSConfig(allow_origins=os.environ.get("CORS_ORIGINS", "*").split(",")),
-    middleware=[DefineMiddleware(DatabaseTokenAuthMiddleware)],
+    middleware=[
+        DefineMiddleware(DemoScopeMiddleware),
+        DefineMiddleware(DatabaseTokenAuthMiddleware),
+    ],
     exception_handlers={HTTPException: http_error, Exception: server_error},
     openapi_config=OpenAPIConfig(
         title="Haven API",

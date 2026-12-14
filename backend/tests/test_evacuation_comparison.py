@@ -95,12 +95,20 @@ def test_household_requirements_follow_allocator_rules_in_contract_order():
         "pets",
         "child_friendly",
         "special_care",
+        "accessible_spaces",
+        "powered_spaces",
+        "refrigerated_spaces",
+        "pet_spaces",
     )
     everything = family(
         "f",
         1,
         1,
         pets=True,
+        pet_count=2,
+        mobility="wheelchair",
+        equipment_power=True,
+        refrigeration=True,
         immediate_medication=True,
         accessibility_notes="x",
         other_special_care="y",
@@ -109,7 +117,10 @@ def test_household_requirements_follow_allocator_rules_in_contract_order():
     assert household_requirements(family("f", 2, 0)) == []
     # Medical notes alone need staff but not the medication label.
     assert household_requirements(family("f", 1, 0, medical_notes="insulin")) == ["medical_staff"]
-    needy = family("f", 1, 1, pets=True, immediate_medication=True)
+    # A declared pet without a count still needs a space; the count stays unknown.
+    assert household_requirements(family("f", 1, 0, pets=True)) == ["pets", "pet_spaces"]
+    assert household_requirements(family("f", 1, 0, mobility="independent")) == []
+    needy = family("f", 1, 1, pets=True, pet_count=1, immediate_medication=True)
     capable = shelter("ok", 0.0, 5)
     assert compatibility_mismatches(needy, capable) == []
 
@@ -159,6 +170,73 @@ def test_summarize_counts_overflow_idle_unmet_and_utilization(fixture):
     assert personalized["max_utilization"] == 0.5 and personalized["min_utilization"] == 0.0
 
 
+def test_comparison_exposes_resource_shortage_and_unknown_capacity_honestly():
+    scarce = shelter("scarce", 0.0, 10)
+    scarce["capacity"]["accessible_spaces"] = 0
+    unknown = shelter("unknown", 1.0, 10)
+    families = [
+        family("f1", 1, 0, mobility="wheelchair"),
+        family("f2", 1, 0, equipment_power=True),
+    ]
+    # f1 requests an accessible space the site does not have.
+    metrics = summarize(families, [scarce], {"f1": scarce, "f2": None})
+    assert metrics["resource_deficits"]["accessible_spaces"] == 1
+    assert metrics["placement_outcomes"] == {"requires_intervention": 2}
+    assert metrics["placement_reasons"]["accessible_spaces_shortage"] == 1
+    assert metrics["placement_reasons"]["no_destination"] == 1
+    preview = build_preview(families, [scarce], {"f1": scarce, "f2": None})
+    first, second = preview["households"]
+    assert first["personalized"]["placement_status"] == "requires_intervention"
+    assert "accessible_spaces_shortage" in first["personalized"]["reasons"]
+    assert second["personalized"]["reasons"] == ["no_destination"]
+    # An unquantified site cannot confirm an accessible placement.
+    provisional = build_preview([families[0]], [unknown], {"f1": unknown})
+    destination = provisional["households"][0]["personalized"]
+    assert destination["placement_status"] == "provisional"
+    assert destination["reasons"] == ["accessible_spaces_unknown"]
+    assert provisional["personalized"]["resource_deficits"]["accessible_spaces"] == 0
+
+
+def test_preview_reports_structured_shortage_and_pickup_pending_honestly():
+    pet = family(
+        "pet",
+        2,
+        0,
+        pets=True,
+        pet_count=3,
+        mobility="wheelchair",
+        step_free_access=True,
+        pickup_required=True,
+    )
+    pickup = family("pickup", 1, 0, pickup_required=True)
+    scarce = shelter("scarce", 0.0, 10)
+    scarce["capacity"]["pet_spaces"] = 1
+    scarce["capacity"]["accessible_spaces"] = 1
+    assigned = {"pet": scarce, "pickup": scarce}
+
+    preview = build_preview([pet, pickup], [scarce], assigned)
+    personalized = preview["personalized"]
+    assert personalized["resource_deficits"]["pet_spaces"] == 2
+    assert personalized["resource_deficits"]["accessible_spaces"] == 0
+    assert personalized["placement_outcomes"] == {
+        "provisional": 1,
+        "requires_intervention": 1,
+    }
+    assert personalized["placement_reasons"] == {
+        "pet_spaces_shortage": 1,
+        "pickup_pending": 2,
+    }
+    assert {"pet_spaces", "accessible_spaces"} <= set(preview["households"][0]["requirements"])
+    assert preview["households"][0]["personalized"]["reasons"] == [
+        "pickup_pending",
+        "pet_spaces_shortage",
+    ]
+    # Pickup is a recorded structured need, but no transport confirmation exists,
+    # so the destination must stay provisional rather than confirmed.
+    assert preview["households"][1]["personalized"]["placement_status"] == "provisional"
+    assert preview["households"][1]["personalized"]["reasons"] == ["pickup_pending"]
+
+
 def test_summarize_handles_unassigned_and_no_households(fixture):
     families, shelters = fixture
     metrics = summarize(families, shelters, {"f1": None, "f2": None})
@@ -179,16 +257,47 @@ def test_build_preview_shape_and_rounding(fixture):
     preview = build_preview(families, shelters, {"f1": by_id["s2"], "f2": None})
     first, second = preview["households"]
     assert first["family_id"] == "f1" and first["people"] == 3 and first["has_car"] is False
-    assert first["requirements"] == ["medication", "medical_staff", "pets", "child_friendly"]
+    assert first["requirements"] == [
+        "medication",
+        "medical_staff",
+        "pets",
+        "child_friendly",
+        "pet_spaces",
+    ]
     assert first["naive"]["shelter_id"] == "s1"
     assert first["naive"]["unmet"] == ["medication", "medical_staff", "pets", "child_friendly"]
+    assert first["naive"]["placement_status"] == "requires_intervention"
+    assert first["naive"]["reasons"] == [
+        "unsupported:pets",
+        "unsupported:child_friendly",
+        "unsupported:medical_staff",
+        "unsupported:medication",
+        "people_capacity_overflow",
+        "pet_spaces_unknown",
+    ]
     assert first["personalized"] == {
         "shelter_id": "s2",
         "distance_km": round(distance(families[0], by_id["s2"]), 3),
         "unmet": [],
+        # The fixture leaves the pet-space count unknown, so it cannot be confirmed.
+        "placement_status": "provisional",
+        "reasons": ["pet_spaces_unknown"],
     }
-    assert second["personalized"] == {"shelter_id": None, "distance_km": None, "unmet": []}
+    assert second["personalized"] == {
+        "shelter_id": None,
+        "distance_km": None,
+        "unmet": [],
+        "placement_status": "requires_intervention",
+        "reasons": ["no_destination"],
+    }
     assert preview["naive"]["households"] == preview["personalized"]["households"] == 2
+    assert preview["naive"]["placement_outcomes"] == {"requires_intervention": 2}
+    assert preview["personalized"]["resource_deficits"] == {
+        "accessible_spaces": 0,
+        "powered_spaces": 0,
+        "refrigerated_spaces": 0,
+        "pet_spaces": 0,
+    }
 
 
 def test_cli_prints_table_and_writes_json(tmp_path, capsys, monkeypatch, fixture):

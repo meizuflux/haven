@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useState, type React
 import { api, ApiError, setToken } from './api'
 import type { Session, User } from './api/types'
 import { isDemoMode } from './demo/mode'
-import { resetDemo } from './demo/store'
+import { resetDemoSession } from './api/live'
 
 type AuthContextValue = {
   user: User | null
@@ -100,8 +100,16 @@ function LiveAuthProvider({ children }: { children: ReactNode }) {
 }
 
 function DemoAuthProvider({ children }: { children: ReactNode }) {
-  const reset = useCallback(async () => {
-    resetDemo()
+  // The dashboard's reset control is a session reset, not a sign-out. Reload after the server has
+  // copied the seed again so every view reads the fresh disposable database.
+  const restart = useCallback(async () => {
+    await resetDemoSession()
+    try {
+      window.dispatchEvent(new CustomEvent('haven:demo-reset', { detail: { at: Date.now() } }))
+    } catch {
+      /* CustomEvent is always available in supported browsers */
+    }
+    window.location.reload()
   }, [])
 
   return (
@@ -111,9 +119,9 @@ function DemoAuthProvider({ children }: { children: ReactNode }) {
         ready: true,
         error: null,
         login: async () => {},
-        logout: reset,
+        logout: restart,
         expire: () => {},
-        resetDemo: reset,
+        resetDemo: restart,
       }}
     >
       {children}

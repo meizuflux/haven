@@ -68,6 +68,65 @@ DEMO_SHELTER_OPERATIONS = {
     "shelter_11": (500, False, False, False, True, False, "available"),
     "shelter_12": (250, True, False, True, False, False, "available"),
 }
+# Explicit finite support inventory for the scenario. These are declared fixture
+# values, not quantities inferred from capability or availability labels. A zero
+# means the site declares no such space; it is not the same as unknown (null).
+DEMO_SHELTER_SUPPORT = {
+    "shelter_01": {
+        "accessible_spaces": 225,
+        "powered_spaces": 180,
+        "refrigerated_spaces": 150,
+        "pet_spaces": 300,
+    },
+    "shelter_04": {
+        "accessible_spaces": 150,
+        "powered_spaces": 120,
+        "refrigerated_spaces": 100,
+        "pet_spaces": 200,
+    },
+    "shelter_05": {
+        "accessible_spaces": 62,
+        "powered_spaces": 50,
+        "refrigerated_spaces": 41,
+        "pet_spaces": 83,
+    },
+    "shelter_06": {
+        "accessible_spaces": 0,
+        "powered_spaces": 0,
+        "refrigerated_spaces": 0,
+        "pet_spaces": 0,
+    },
+    "shelter_08": {
+        "accessible_spaces": 62,
+        "powered_spaces": 0,
+        "refrigerated_spaces": 0,
+        "pet_spaces": 83,
+    },
+    "shelter_09": {
+        "accessible_spaces": 31,
+        "powered_spaces": 0,
+        "refrigerated_spaces": 0,
+        "pet_spaces": 0,
+    },
+    "shelter_10": {
+        "accessible_spaces": 0,
+        "powered_spaces": 0,
+        "refrigerated_spaces": 0,
+        "pet_spaces": 0,
+    },
+    "shelter_11": {
+        "accessible_spaces": 0,
+        "powered_spaces": 0,
+        "refrigerated_spaces": 0,
+        "pet_spaces": 0,
+    },
+    "shelter_12": {
+        "accessible_spaces": 31,
+        "powered_spaces": 25,
+        "refrigerated_spaces": 20,
+        "pet_spaces": 0,
+    },
+}
 
 
 def demo_shelter_snapshots(locations: dict[str, Any]) -> list[dict[str, Any]]:
@@ -87,7 +146,11 @@ def demo_shelter_snapshots(locations: dict[str, Any]) -> list[dict[str, Any]]:
                 "status": "open",
                 "location": {"latitude": site["latitude"], "longitude": site["longitude"]},
                 "allocation_budget": total,
-                "capacity": {"total_people": total, "available_people": total},
+                "capacity": {
+                    "total_people": total,
+                    "available_people": total,
+                    **DEMO_SHELTER_SUPPORT[identity],
+                },
                 "capabilities": {
                     "pets_allowed": pets,
                     "child_friendly": child_friendly,

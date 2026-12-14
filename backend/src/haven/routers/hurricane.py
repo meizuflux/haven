@@ -11,11 +11,19 @@ from litestar import Request, Router, get, post
 from litestar.params import Body, FromPath
 
 from haven.activity import record_activity
+from haven.allocation import clear_workflow_state, published_diagnostics_for
 from haven.api_common import error, require_disaster
 from haven.auth import get_authenticated_user, now, operator_guard, timestamp
 from haven.db import connect
 from haven.evacuation_comparison import build_preview
-from haven.openapi import BEARER, EvacuationPreview, HurricaneStatus, errors
+from haven.openapi import (
+    BEARER,
+    AllocationDraft,
+    AllocationPublished,
+    EvacuationPreview,
+    HurricaneStatus,
+    errors,
+)
 from haven.rows import (
     ALLOCATION_FAMILY_COLUMNS,
     ALLOCATION_SHELTER_COLUMNS,
@@ -23,6 +31,11 @@ from haven.rows import (
     allocation_shelter_from_row,
     projection,
     row_mapping,
+)
+from haven.workflows import (
+    AllocationWorkflowError,
+    draft_allocation,
+    publish_allocation,
 )
 
 DEFAULT_NAME = "Hurricane Delia"
@@ -32,6 +45,14 @@ DEFAULT_CATEGORY = 4
 class HurricaneInitiate(msgspec.Struct, forbid_unknown_fields=True):
     name: str = DEFAULT_NAME
     category: Annotated[int, msgspec.Meta(ge=1, le=5)] = DEFAULT_CATEGORY
+
+
+class AllocationPublish(msgspec.Struct, forbid_unknown_fields=True):
+    revision: Annotated[str, msgspec.Meta(min_length=1, max_length=200)]
+
+
+def _workflow_error(exc: AllocationWorkflowError) -> None:
+    error(exc.status_code, exc.code, str(exc))
 
 
 def _status(disaster_id: str, row: Any) -> HurricaneStatus:
@@ -179,6 +200,9 @@ async def initiate_hurricane(
                 "updated_at = excluded.updated_at",
                 (disaster_id, name, category, stamp, update_id, stamp),
             )
+            # A new operation starts without drafts or diagnostics from an
+            # earlier rehearsal, so the preview cannot show stale evidence.
+            await clear_workflow_state(connection, disaster_id)
             result = await _read_status(connection, disaster_id)
             await connection.execute("COMMIT")
         except BaseException:
@@ -231,12 +255,71 @@ async def reset_hurricane(disaster_id: FromPath[str]) -> HurricaneStatus:
             await connection.execute(
                 "DELETE FROM hurricane_status WHERE disaster_id = ?", (disaster_id,)
             )
+            await clear_workflow_state(connection, disaster_id)
             result = await _read_status(connection, disaster_id)
             await connection.execute("COMMIT")
         except BaseException:
             await connection.execute("ROLLBACK")
             raise
     return result
+
+
+@post(
+    "/disasters/{disaster_id:str}/allocation/draft",
+    tags=["Allocation"],
+    security=BEARER,
+    guards=[operator_guard],
+    status_code=200,
+    responses=errors(400, 401, 403, 404, 409, 500),
+    description=(
+        "Operator only. Solves a stable preview diff for an active operation without "
+        "changing the published assignments. Replaces any previous draft."
+    ),
+)
+async def create_allocation_draft(disaster_id: FromPath[str]) -> AllocationDraft:
+    async with connect() as connection:
+        await connection.execute("BEGIN IMMEDIATE")
+        try:
+            await require_disaster(connection, disaster_id)
+            try:
+                draft = await draft_allocation(connection, disaster_id)
+            except AllocationWorkflowError as exc:
+                _workflow_error(exc)
+            await connection.execute("COMMIT")
+        except BaseException:
+            await connection.execute("ROLLBACK")
+            raise
+    return draft
+
+
+@post(
+    "/disasters/{disaster_id:str}/allocation/publish",
+    tags=["Allocation"],
+    security=BEARER,
+    guards=[operator_guard],
+    status_code=200,
+    responses=errors(400, 401, 403, 404, 409, 500),
+    description=(
+        "Operator only, atomic. Publishes exactly the reviewed draft revision. A stale "
+        "draft or a failed solve leaves the published plan unchanged."
+    ),
+)
+async def publish_allocation_draft(
+    disaster_id: FromPath[str], data: Annotated[AllocationPublish, Body()]
+) -> AllocationPublished:
+    async with connect() as connection:
+        await connection.execute("BEGIN IMMEDIATE")
+        try:
+            await require_disaster(connection, disaster_id)
+            try:
+                await publish_allocation(connection, disaster_id, data.revision)
+            except AllocationWorkflowError as exc:
+                _workflow_error(exc)
+            await connection.execute("COMMIT")
+        except BaseException:
+            await connection.execute("ROLLBACK")
+            raise
+    return {"published": True}
 
 
 @get(
@@ -299,13 +382,25 @@ async def preview_for(connection, disaster_id: str) -> EvacuationPreview:
     by_id = {shelter["id"]: shelter for shelter in shelters}
     personalized = {f["id"]: by_id.get(assignments.get(f["id"])) for f in families}
     preview = await asyncio.to_thread(build_preview, families, shelters, personalized)
-    return cast(
-        EvacuationPreview,
-        {"disaster_id": disaster_id, "generated_at": timestamp(now()), **preview},
-    )
+    response: dict[str, Any] = {
+        "disaster_id": disaster_id,
+        "generated_at": timestamp(now()),
+        **preview,
+    }
+    diagnostics = await published_diagnostics_for(connection, disaster_id)
+    if diagnostics is not None:
+        response["diagnostics"] = diagnostics
+    return cast(EvacuationPreview, response)
 
 
 router = Router(
     path="/",
-    route_handlers=[get_hurricane, initiate_hurricane, reset_hurricane, evacuation_preview],
+    route_handlers=[
+        get_hurricane,
+        initiate_hurricane,
+        reset_hurricane,
+        create_allocation_draft,
+        publish_allocation_draft,
+        evacuation_preview,
+    ],
 )

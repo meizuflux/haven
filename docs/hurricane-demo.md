@@ -5,6 +5,26 @@ a hurricane status (peace or active), an "Initiate hurricane" control, an evacua
 compares Haven's personalized allocation with the old nearest-shelter approach, and the household
 app's reaction. It extends the existing API; no existing endpoint changes shape.
 
+## Runtime and storage
+
+The backend supports **Python 3.14 only** (`>=3.14,<3.15`). Install it with
+`UV_PYTHON=3.14 uv sync --locked` from `backend/`; `uv.lock` and the CI workflow pin the same
+runtime.
+
+The interactive demo is written to a private server-side SQLite copy per browser profile, not to a
+browser overlay. `POST /api/demo/session` creates or resumes an opaque HttpOnly session cookie;
+`POST /api/demo/session/reset` replaces only that profile's copy. Both are bodyless and require
+`X-Haven-Demo: 1`; a cross-site `Sec-Fetch-Site` or mismatched `Origin` is rejected. The immutable seed
+at `DEMO_DATABASE_PATH` is opened read-only, verified through its `demo_seed` marker and version,
+copied with SQLite's backup API, and never modified. Missing or expired cookies return `401` and
+never fall back to the application database. See
+[anonymous demo sessions](../backend/README.md#anonymous-demo-sessions) for settings, expiry, and
+the copy limit.
+
+The household app used by the public demo is the same Expo project as the native app. The native
+quick start is in [`app/README.md`](../app/README.md#run-it); production serves its web export under
+`/resident/` on the same origin as the dashboard and API.
+
 ## Demo flow
 
 1. **Peace.** The government dashboard is all green: "All clear — no active hurricane." Shelters are
@@ -29,7 +49,10 @@ demo never invents quantities or costs.
 ## API add-on
 
 All paths are under `/api`. Errors use the existing `{"error": {"code", "message"}}` envelope.
-`404 disaster_not_found` applies to every path below.
+`404 disaster_not_found` applies to every path below. In the anonymous demo, the operator client
+maps these calls to `/api/demo/operator/...` and the household client maps them to
+`/api/demo/resident/...`; both namespaces read and write the same per-browser session copy. The
+public `/api/demo/...` preview routes stay anonymous and read-only.
 
 ### Hurricane status
 
@@ -128,13 +151,36 @@ just compare-naive --json comparison.json            # also write the full compa
 
 ## Running the demo
 
+The shortest path is the isolated one-origin command. It builds the landing page, dashboard, and
+resident Expo web export, seeds disposable files under `.runtime/demo-smoke/db/`, prints the local
+URL, and serves `/`, `/dashboard/`, `/resident/`, and `/api/` until you press Ctrl-C:
+
+```sh
+node scripts/demo-smoke/run.mjs --serve
+```
+
+The complete browser walkthrough is `node scripts/demo-smoke/run.mjs` (see
+[demo smoke](demo-smoke.md)); neither command deploys anything.
+
+For separate development servers:
+
 ```sh
 cd backend
-just demo-data                                 # rebuilds the disposable demo database
+just demo-data                                 # destructive: rebuilds the disposable demo database
 just dev                                       # API on http://127.0.0.1:8000
 cd ../frontend && npm run dev                  # dashboard on http://localhost:5173
 cd ../app && npm start                         # household app on http://localhost:8081 (press w)
 ```
+
+Those separate servers run the live authenticated apps. The anonymous demo shell additionally
+needs `VITE_DEMO_MODE=1`, `EXPO_PUBLIC_DEMO_MODE=1`, and `DEMO_DATABASE_PATH`; see
+[demo shell](demo-shell.md). `node scripts/demo-smoke/run.mjs --serve` configures all of it.
+
+**Stop the API before running `just demo-data` or any other command that replaces a database.**
+`just demo-data` deletes and recreates `DATABASE_PATH` (or `DEMO_DATABASE_PATH` when set) and
+discards its accounts, records, and sessions. `just demo-seed` rebuilds only the isolated demo seed.
+`just schema` is non-destructive. From a clean checkout, `node scripts/demo-smoke/run.mjs --serve`
+avoids touching either configured database.
 
 Sign in to the dashboard as `gov@gov.com` (password `gov`) and to the household app as
 `family@family.com` (password `family`). Then: show the green peace dashboard and the household's plan on the phone →
@@ -142,6 +188,10 @@ Sign in to the dashboard as `gov@gov.com` (password `gov`) and to the household 
 over-capacity shelters → switch to "Haven personalized" → **Initiate hurricane** (the phone shows the
 evacuation order within 30 seconds) → **Stop disaster** to rehearse again. Keep the
 dashboard tab in front while the animation plays; browsers pause animation in background tabs.
+
+The anonymous demo resident is `family_0062` (the same household the resident web demo opens). Its
+help reports are available at `/api/demo/resident/families/family_0062/reports` and in the
+operator report queue.
 
 The initiate broadcast is stored with an explicit `{"type": "all"}` target so reset can find and
 remove it; families see it like any broadcast to all households.
@@ -151,4 +201,23 @@ remove it; families see it like any broadcast to all households.
 `just demo-data` also gives `family@family.com` a household profile: 2 adults, 1 child, a pet,
 immediate medication (insulin), a wheelchair-accessible entrance need and no car, placed where the
 nearest shelter has no medical staff or medication. Nearest-shelter routing would fail them; Haven's
-plan sends them to a shelter that supports every need.
+plan sends them to a shelter that supports every need. The anonymous demo resident is the synthetic
+`family_0062`; it is a separate record in the disposable seed.
+
+## Production one-origin deployment
+
+The public demo must be served over HTTPS from one origin, because both frames share one session
+cookie and the same-origin mutation header is required. Mount the landing page and dashboard at
+`/`, the dashboard client at `/dashboard/`, the Expo web export at `/resident/`, and redirect `/app/`
+and `/app/*` to `/resident/`. Proxy `/api/`, `/health`, and `/schema` to the single Litestar process.
+
+- Terminate TLS in front of the API and forward the original `Host`; do not trust unchecked
+  `X-Forwarded-*` headers from the open internet.
+- The session cookie is `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` on HTTPS. Session-bound
+  API responses are `Cache-Control: no-store`; HTML documents should be `no-store` as well.
+- Run one API worker. The session registry and locks are in-process, with `DEMO_SESSION_MAX`
+  (default 32) and `DEMO_SESSION_IDLE_SECONDS` (default 3600) bounds. Copies are removed on restart.
+- Keep `DEMO_DATABASE_PATH` outside the web root and point `DEMO_SESSION_DIR` at private temporary
+  storage that contains no seed or application database.
+- Do not expose the application API or resident build on a second hostname; the browser cookie and
+  the same-origin check would not apply.

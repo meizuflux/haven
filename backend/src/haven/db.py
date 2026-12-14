@@ -3,16 +3,30 @@
 import asyncio
 import os
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 import apsw
 
 SCHEMA = Path(__file__).with_name("schema.sql")
+_request_database: ContextVar[Path | None] = ContextVar("haven_request_database", default=None)
+
+
+def set_request_database(path: Path | None):
+    """Bind the current request to a database, returning a context token."""
+    return _request_database.set(path)
+
+
+def reset_request_database(token) -> None:
+    """Restore the database binding that preceded ``set_request_database``."""
+    _request_database.reset(token)
 
 
 def database_path() -> Path:
-    """The application database used by authenticated reads and writes."""
-    return Path(os.environ.get("DATABASE_PATH", "disaster_response.sqlite3"))
+    """The database for the current request, or the application database."""
+    return _request_database.get() or Path(
+        os.environ.get("DATABASE_PATH", "disaster_response.sqlite3")
+    )
 
 
 def demo_database_path() -> Path | None:

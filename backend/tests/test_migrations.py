@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 
 import apsw
@@ -27,7 +28,7 @@ def test_legacy_database_is_migrated_once_without_losing_data():
             await migrate_database(connection)
 
             version = await (await connection.execute("PRAGMA user_version")).fetchone()
-            assert version == (5,)
+            assert version == (6,)
             tables = await (
                 await connection.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
@@ -39,6 +40,12 @@ def test_legacy_database_is_migrated_once_without_losing_data():
             assert ("broadcast_targets",) in tables
             assert ("hurricane_status",) in tables
             assert ("demo_seed",) in tables
+            index = await (
+                await connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'reports_family_created_idx'"
+                )
+            ).fetchone()
+            assert index == ("reports_family_created_idx",)
             assert not {
                 ("organizations",),
                 ("resource_types",),
@@ -56,6 +63,59 @@ def test_legacy_database_is_migrated_once_without_losing_data():
             await connection.aclose()
 
     asyncio.run(exercise())
+
+
+def test_additive_household_fields_do_not_rewrite_legacy_json(tmp_path, monkeypatch):
+    path = tmp_path / "legacy-json.sqlite3"
+    monkeypatch.setenv("DATABASE_PATH", str(path))
+    asyncio.run(initialize_database())
+    needs = {
+        "pets": True,
+        "immediate_medication": False,
+        "medical_notes": "Recorded before structured requirements existed.",
+        "accessibility_notes": None,
+        "other_special_care": None,
+    }
+    capacity = {"total_people": 10, "available_people": 4}
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "INSERT INTO users VALUES ('owner', 'owner@example.com', 'unused', 'family', "
+            "'2026-01-01')"
+        )
+        connection.execute(
+            "INSERT INTO disasters VALUES ('disaster', 'flood', 'Flood', 'active', 'County', "
+            "'2026-01-01')"
+        )
+        connection.execute(
+            "INSERT INTO families VALUES ('family', 'owner', 'disaster', 2, 0, 28, -82, ?, "
+            "'{\"has_car\": false}', '2026-01-01', '2026-01-01')",
+            (json.dumps(needs),),
+        )
+        connection.execute(
+            "INSERT INTO shelters VALUES ('shelter', 'disaster', 'Shelter', 'Road', 28, -82, "
+            "'open', ?, '{}', '{}', '2026-01-01')",
+            (json.dumps(capacity),),
+        )
+        connection.execute("DROP INDEX reports_family_created_idx")
+        connection.execute("PRAGMA user_version = 5")
+
+    asyncio.run(initialize_database())
+
+    with sqlite3.connect(path) as connection:
+        stored_needs = json.loads(
+            connection.execute("SELECT needs_json FROM families").fetchone()[0]
+        )
+        assert stored_needs == needs
+        stored_capacity = json.loads(
+            connection.execute("SELECT capacity_json FROM shelters").fetchone()[0]
+        )
+        assert set(stored_capacity) == {"total_people", "available_people"}
+        assert stored_capacity["total_people"] == 10
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert connection.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'index' AND name = 'reports_family_created_idx'"
+        ).fetchone() == ("reports_family_created_idx",)
 
 
 def test_newer_schema_version_is_rejected():
