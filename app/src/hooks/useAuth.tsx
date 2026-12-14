@@ -1,9 +1,9 @@
-﻿﻿// Family account session: restores a saved token, signs in or registers, and signs out.
+﻿// Family account session: restores a saved token, signs in or registers, and signs out.
 // Only explicit web demo builds (EXPO_PUBLIC_DEMO_MODE=1) enter as the anonymous demo household.
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { z } from 'zod';
-import { isDemoMode } from '../demo/mode';
-import { DEMO_RESIDENT_ID, resetDemo } from '../demo/store';
+import { DEMO_RESIDENT_ID, isDemoMode } from '../demo/mode';
+import { listenForDemoReset, resetDemoSession } from '../demo/session';
 import { http } from '../services/api/client';
 import { session } from '../services/api/session';
 
@@ -76,9 +76,16 @@ function LiveAuthProvider({ children }: { children: React.ReactNode }) {
 function DemoAuthProvider({ children }: { children: React.ReactNode }) {
   // Public demo reads need no bearer token; drop any token left by an earlier live-API build.
   useEffect(() => { void session.setToken(null); }, []);
+  // The shared demo shell resets the server session and reloads both frames; drop device state first.
+  useEffect(() => listenForDemoReset(), []);
 
   async function reset() {
-    resetDemo();
+    try {
+      await resetDemoSession();
+      if (typeof window !== 'undefined') window.location.reload();
+    } catch (error) {
+      console.error('Could not reset the demo session', error);
+    }
   }
 
   return (

@@ -1,12 +1,41 @@
-import { useEffect, useMemo, useState } from 'react'
-import { CloudLightning, Play, RefreshCw, RotateCcw, X } from 'lucide-react'
-import type { EvacuationMetrics, Requirement } from '../api/types'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useLocation } from 'react-router-dom'
+import { Play, RefreshCw, X } from 'lucide-react'
+import type { EvacuationHousehold, EvacuationMetrics, Requirement } from '../api/types'
+import { ApiError } from '../api'
+import * as live from '../api/live'
 import { useData } from '../data'
-import { Meter, Seg } from '../components/ui'
+import { Meter, ResidentViewLink, Seg } from '../components/ui'
 import OpsMap from '../components/OpsMap'
 import EvacCanvas, { type EvacFilter, type EvacPhase, type EvacPin } from '../components/EvacCanvas'
-import { InitiateHurricaneDialog, useHurricanePhase } from '../components/HurricaneDialogs'
-import { REQUIREMENTS, REQ_UNMET_LABEL, km, pct, useEvacuationPreview, type Algo } from '../lib/evac'
+import AllocationDraftPanel from '../components/AllocationDraftPanel'
+import SolverDiagnosticsPanel from '../components/SolverDiagnosticsPanel'
+import { useHurricanePhase } from '../components/HurricaneDialogs'
+import { REQUIREMENTS, km, needTotals, pct, requirementLabel, unmetLabel, hasUnmet, useEvacuationPreview, type Algo } from '../lib/evac'
+import {
+  COMPATIBILITY_MISMATCH_LABEL,
+  comparisonHeadline,
+  formatDeficits,
+  placementTally,
+  resourceDeficitRows,
+} from '../lib/outcomes'
+import {
+  allocationDraftPath,
+  allocationPublishPath,
+  kmDelta,
+  type AllocationDraft,
+  type PreviewWithDiagnostics,
+} from '../lib/allocation'
+import { errorMessage } from '../lib/ops'
+import '../components/operator.css'
+
+// The allocation draft/publish endpoints are additive and not part of the
+// generated LiveApi yet. Delegate to the transport that already exists instead
+// of duplicating request handling: same headers, token, demo mapping and error
+// shape as every other call.
+const request = (live as unknown as {
+  request: <T>(method: string, path: string, body?: unknown) => Promise<T>
+}).request
 
 const NO_LAYERS = { shelters: false, families: false, reports: false }
 
@@ -35,17 +64,19 @@ function travelDelta(n: number | null, p: number | null): Row['delta'] {
 
 function buildRows(naive: EvacuationMetrics, pers: EvacuationMetrics): Row[] {
   const rows: Row[] = [{
-    key: 'any', label: 'Households with unmet needs', filter: 'any',
+    key: 'any', label: COMPATIBILITY_MISMATCH_LABEL, filter: 'any',
     naive: naive.unmet_households.toLocaleString(), personalized: pers.unmet_households.toLocaleString(),
     delta: countDelta(naive.unmet_households, pers.unmet_households),
   }]
+  const naiveNeeds = needTotals(naive)
+  const persNeeds = needTotals(pers)
   for (const r of REQUIREMENTS) {
-    const nn = naive.needs.find((x) => x.requirement === r)
-    const pn = pers.needs.find((x) => x.requirement === r)
+    const nn = naiveNeeds.get(r)
+    const pn = persNeeds.get(r)
     const total = nn?.households ?? pn?.households ?? 0
     if (!total) continue
     rows.push({
-      key: r, label: REQ_UNMET_LABEL[r], filter: r,
+      key: r, label: unmetLabel(r), filter: r,
       naive: `${nn?.unmet_households ?? 0} / ${total}`, personalized: `${pn?.unmet_households ?? 0} / ${total}`,
       delta: countDelta(nn?.unmet_households ?? 0, pn?.unmet_households ?? 0),
     })
@@ -64,30 +95,25 @@ function buildRows(naive: EvacuationMetrics, pers: EvacuationMetrics): Row[] {
   return rows
 }
 
-function headline(n: number, p: number): string {
-  if (p === 0 && n > 0) return `Haven meets every listed need: 0 vs ${n.toLocaleString()} households with unmet needs`
-  if (p === 0) return 'Both approaches meet every listed need; compare capacity and travel below'
-  if (p < n) return `Haven cuts households with unmet needs from ${n.toLocaleString()} to ${p.toLocaleString()}`
-  return `Households with unmet needs: ${p.toLocaleString()} with Haven vs ${n.toLocaleString()} nearest-shelter`
-}
-
-const filterLabel = (f: Requirement | 'any') => (f === 'any' ? 'Households with unmet needs' : REQ_UNMET_LABEL[f])
+const filterLabel = (f: Requirement | 'any') => (f === 'any' ? COMPATIBILITY_MISMATCH_LABEL : unmetLabel(f))
 
 export default function EvacuationPreview() {
   const d = useData()
   const phase = useHurricanePhase()
-  const { preview, loading, error, reload } = useEvacuationPreview(d.disasterId)
-  const [algo, setAlgo] = useState<Algo>('naive')
+  const location = useLocation()
+  const { preview: rawPreview, loading, error, reload } = useEvacuationPreview(d.disasterId)
+  const preview = rawPreview as PreviewWithDiagnostics | null
+  const [algo, setAlgo] = useState<Algo>(() => (phase === 'active' ? 'personalized' : 'naive'))
   const [run, setRun] = useState<EvacPhase>('ready')
   const [filter, setFilter] = useState<EvacFilter>(null)
-  const [initiating, setInitiating] = useState<{ disasterId: string | null } | null>(null)
-
-  // Opening a confirmation pins it to the current disaster; a selection change
-  // dismisses it so another disaster's peace status cannot re-enable it.
-  const initiatingForCurrentDisaster = initiating?.disasterId === d.disasterId ? initiating : null
-  useEffect(() => {
-    if (initiating && initiating.disasterId !== d.disasterId) setInitiating(null)
-  }, [d.disasterId, initiating])
+  const [focusFamilyId, setFocusFamilyId] = useState<string | null>(null)
+  const [draft, setDraft] = useState<AllocationDraft | null>(null)
+  const [draftBusy, setDraftBusy] = useState(false)
+  const [draftError, setDraftError] = useState<string | null>(null)
+  const [draftStale, setDraftStale] = useState(false)
+  const [published, setPublished] = useState<string | null>(null)
+  const previousPhase = useRef(phase)
+  const draftShelterSignature = useRef<string | null>(null)
 
   const households = preview?.households
   const extraPoints = useMemo(() => (households ?? []).map((h): [number, number] => [h.location.latitude, h.location.longitude]), [households])
@@ -106,19 +132,136 @@ export default function EvacuationPreview() {
 
   const rows = useMemo(() => (preview ? buildRows(preview.naive, preview.personalized) : []), [preview])
   const metrics = preview?.[algo]
+  // Only the active order's Haven plan is live. The nearest-shelter column is a
+  // comparison baseline, and a peace-time Haven plan is still a preview.
+  const livePublished = phase === 'active' && algo === 'personalized'
   const highlighted = useMemo(() => {
     if (!households || !filter) return 0
-    return households.filter((h) => (filter === 'any' ? h[algo].unmet.length > 0 : h[algo].unmet.includes(filter))).length
+    return households.filter((h) => hasUnmet(h[algo], filter)).length
   }, [households, filter, algo])
+  const focusedHousehold = useMemo(
+    () => (focusFamilyId ? (households?.find((h) => h.family_id === focusFamilyId) ?? null) : null),
+    [focusFamilyId, households],
+  )
+  const shelterSignature = useMemo(
+    () => d.shelters.map((s) => `${s.id}:${s.status}:${s.capacity.total_people}:${s.capacity.available_people}:${s.updated_at}`).join('|'),
+    [d.shelters],
+  )
+
+  // An order navigates here with a fresh state value. Show the published Haven
+  // plan, never the nearest-shelter preview the operator may have left open, and
+  // refetch because the order changes what is published. This also covers the
+  // case where the operator is already on this page when the order is issued.
+  const issuedAt = (location.state as { issuedAt?: number } | null)?.issuedAt
+  useEffect(() => {
+    if (!issuedAt) return
+    setAlgo('personalized')
+    setFilter(null)
+    setFocusFamilyId(null)
+    setRun('ready')
+    setDraft(null)
+    setDraftError(null)
+    setDraftStale(false)
+    void reload()
+  }, [issuedAt, reload])
+
+  // A successful status poll that flips peace -> active also selects the
+  // published plan, drops stale filters and refetches, including after a reload.
+  useEffect(() => {
+    const previous = previousPhase.current
+    previousPhase.current = phase
+    if (phase === 'active' && previous !== 'active') {
+      setAlgo('personalized')
+      setFilter(null)
+      setFocusFamilyId(null)
+      setRun('ready')
+      setDraft(null)
+      setDraftError(null)
+      setDraftStale(false)
+      void reload()
+    } else if (phase === 'peace' && previous === 'active') {
+      setDraft(null)
+      setDraftError(null)
+      setDraftStale(false)
+      setPublished(null)
+      setFilter(null)
+      setFocusFamilyId(null)
+    }
+  }, [phase, reload])
+
+  // Shelter capacity or status changes while a draft is open make that draft
+  // unsafe to publish. The revision check stays the final authority.
+  useEffect(() => {
+    if (!draft) {
+      draftShelterSignature.current = shelterSignature
+      return
+    }
+    if (draftShelterSignature.current != null && draftShelterSignature.current !== shelterSignature) {
+      setDraftStale(true)
+    }
+  }, [shelterSignature, draft])
 
   const pick = (a: Algo) => { setAlgo(a); setRun('ready') }
-  const toggleFilter = (f: EvacFilter) => setFilter((cur) => (cur === f ? null : f))
+  const toggleFilter = (f: EvacFilter) => {
+    setFilter((current) => {
+      const next = current === f ? null : f
+      if (next) setFocusFamilyId(null)
+      return next
+    })
+  }
+  const focusHousehold = (id: string) => {
+    setFocusFamilyId(id || null)
+    if (id) setFilter(null)
+  }
+  const shelterName = (id: string | null) => (id ? d.shelters.find((s) => s.id === id)?.name ?? id : 'Unassigned')
+
+  const createDraft = async () => {
+    if (!d.disasterId) return
+    setDraftBusy(true)
+    setDraftError(null)
+    setPublished(null)
+    try {
+      const next = await request<AllocationDraft>('POST', allocationDraftPath(d.disasterId))
+      setDraft(next)
+      setDraftStale(false)
+      draftShelterSignature.current = shelterSignature
+    } catch (e) {
+      setDraftError(errorMessage(e))
+    } finally {
+      setDraftBusy(false)
+    }
+  }
+
+  const publishDraft = async () => {
+    if (!d.disasterId || !draft) return
+    const revision = draft.revision
+    setDraftBusy(true)
+    setDraftError(null)
+    try {
+      await request<{ published: boolean }>('POST', allocationPublishPath(d.disasterId), { revision })
+    } catch (e) {
+      setDraftError(errorMessage(e))
+      if (e instanceof ApiError && (e.status === 409 || e.code === 'stale_revision')) setDraftStale(true)
+      setDraftBusy(false)
+      return
+    }
+    setDraft(null)
+    setDraftStale(false)
+    setPublished(revision)
+    setFilter(null)
+    setFocusFamilyId(null)
+    setAlgo('personalized')
+    setRun('ready')
+    setDraftBusy(false)
+    // The plan is live even if a follow-up refresh fails; the poll retries.
+    await Promise.allSettled([d.refresh(), reload()])
+  }
 
   return (
     <div className="hx-overview hx-evac">
       <div className="hx-mapcol">
         <OpsMap shelters={d.shelters} layers={NO_LAYERS} fitKey={`${d.disasterId}:${preview ? 1 : 0}`} extraPoints={extraPoints} popups={false}>
-          {preview && <EvacCanvas households={preview.households} pins={pins} algo={algo} phase={run} onDone={() => setRun('done')} filter={filter} />}
+          {preview && <EvacCanvas households={preview.households} pins={pins} algo={algo} phase={run} onDone={() => setRun('done')} filter={filter} focusFamilyId={focusFamilyId} />}
         </OpsMap>
 
         <div className="hx-float hx-evac-controls">
@@ -126,21 +269,21 @@ export default function EvacuationPreview() {
             <Seg label="Routing method" value={algo} onChange={pick}
               options={[['naive', 'Nearest shelter'], ['personalized', 'Haven personalized']]} />
             {run === 'done'
-              ? <button className="btn" onClick={() => setRun('ready')}><RotateCcw size={13} /> Reset</button>
+              ? <button className="btn" onClick={() => setRun('running')}><Play size={13} /> Replay preview</button>
               : <button className="btn btn-primary" onClick={() => setRun('running')} disabled={!preview || run === 'running'}><Play size={13} /> {run === 'running' ? 'Running…' : 'Run preview'}</button>}
-            {phase === 'peace' && <button className="btn btn-danger" onClick={() => setInitiating({ disasterId: d.disasterId })}><CloudLightning size={14} /> Initiate hurricane</button>}
+            {phase === 'peace' && <span className="small muted">Issue the evacuation order from the dashboard header.</span>}
           </div>
           {phase === 'unavailable' && (
-            <span className="small" style={{ color: 'var(--red)' }} role="alert">Hurricane status unavailable; initiation is disabled until a status refresh succeeds.</span>
+            <span className="small" style={{ color: 'var(--red)' }} role="alert">Hurricane status unavailable; the order action stays disabled until a status refresh succeeds.</span>
           )}
-          <span className="small muted">Simulation · straight-line paths, not routes</span>
+          <span className="small muted">Simulation · straight-line paths, not routes. Reduced-motion settings jump to the final assignment.</span>
         </div>
 
         <div className="hx-float hx-layers" aria-label="Legend">
           <div className="key" style={{ borderTop: 0, paddingTop: 0 }}>
             <span><i style={{ background: '#9fb2c6' }} />No special needs</span>
-            <span><i style={{ background: '#4fc48d' }} />All needs met</span>
-            <span><i style={{ background: '#f2615e' }} />Unmet need</span>
+            <span><i style={{ background: '#4fc48d' }} />Needs compatible</span>
+            <span><i style={{ background: '#f2615e' }} />Compatibility mismatch</span>
           </div>
         </div>
         {!preview && (
@@ -160,8 +303,83 @@ export default function EvacuationPreview() {
           {!preview && !error && <p className="muted">Loading preview…</p>}
           {preview && (
             <>
-              <p className="hx-evac-headline">{headline(preview.naive.unmet_households, preview.personalized.unmet_households)}</p>
+              <div className="hx-plan-banner">
+                <div className="row">
+                  <span className={`badge ${livePublished ? 't-green' : algo === 'personalized' ? 't-blue' : 't-muted'}`}>
+                    {phase === 'active'
+                      ? (algo === 'personalized' ? 'Published Haven plan' : 'Nearest-shelter baseline')
+                      : (algo === 'personalized' ? 'Haven plan preview' : 'Nearest-shelter baseline')}
+                  </span>
+                  {phase === 'active' && <span className="badge t-red">Evacuation active</span>}
+                </div>
+                <p>
+                  {phase === 'active'
+                    ? (algo === 'personalized'
+                      ? 'This is the published Haven plan. Nearest-shelter figures stay available as the baseline comparison.'
+                      : 'The Haven plan is published; this column is the nearest-shelter baseline for comparison only.')
+                    : 'No order is active. Compare both plans before issuing an evacuation order.'}
+                </p>
+              </div>
+              <p className="hx-evac-headline">{comparisonHeadline(preview.naive, preview.personalized)}</p>
               <p className="small muted">{preview.personalized.households.toLocaleString()} households, {preview.personalized.people.toLocaleString()} people. Supply labels are availability signals, not inventory.</p>
+              <PlacementOutcomes metrics={preview.personalized} />
+
+              {published && livePublished && (
+                <div className="notice notice-ok" role="status">
+                  <p>Plan {published.slice(0, 8)} is published. Households and the resident view now use these assignments.</p>
+                  <div style={{ marginTop: 8 }}><ResidentViewLink label="Check resident view" /></div>
+                </div>
+              )}
+
+              {phase === 'active' && (draft ? (
+                <AllocationDraftPanel
+                  draft={draft}
+                  shelterName={shelterName}
+                  busy={draftBusy}
+                  stale={draftStale}
+                  error={draftError}
+                  onRecompute={createDraft}
+                  onDiscard={() => { setDraft(null); setDraftError(null); setDraftStale(false) }}
+                  onPublish={publishDraft}
+                />
+              ) : (
+                <div className="hx-draft-free">
+                  <div className="row">
+                    <button className="btn" onClick={createDraft} disabled={draftBusy || !households}>
+                      <RefreshCw size={13} /> {draftBusy ? 'Computing draft…' : 'Preview reallocation'}
+                    </button>
+                    <span className="small muted">Review proposed moves before changing the live plan.</span>
+                  </div>
+                  {draftError && <p className="notice notice-error" role="alert">{draftError}</p>}
+                </div>
+              ))}
+
+              <ul className="hx-evac-deltas" aria-label="Headline comparison">
+                <DeltaCard
+                  label={COMPATIBILITY_MISMATCH_LABEL}
+                  value={preview.personalized.unmet_households.toLocaleString()}
+                  sub={`Nearest: ${preview.naive.unmet_households.toLocaleString()}`}
+                  change={countDelta(preview.naive.unmet_households, preview.personalized.unmet_households)?.text}
+                  tone={preview.personalized.unmet_households < preview.naive.unmet_households ? 'good' : preview.personalized.unmet_households > preview.naive.unmet_households ? 'bad' : 'neutral'}
+                />
+                <DeltaCard
+                  label="People over capacity"
+                  value={preview.personalized.people_over_capacity.toLocaleString()}
+                  sub={`Nearest: ${preview.naive.people_over_capacity.toLocaleString()}`}
+                  change={countDelta(preview.naive.people_over_capacity, preview.personalized.people_over_capacity)?.text}
+                  tone={preview.personalized.people_over_capacity < preview.naive.people_over_capacity ? 'good' : preview.personalized.people_over_capacity > preview.naive.people_over_capacity ? 'bad' : 'neutral'}
+                />
+                <DeltaCard
+                  label="Average travel"
+                  value={km(preview.personalized.travel.mean_km)}
+                  sub={`Nearest: ${km(preview.naive.travel.mean_km)}`}
+                  change={preview.personalized.travel.mean_km != null && preview.naive.travel.mean_km != null
+                    ? kmDelta(preview.personalized.travel.mean_km - preview.naive.travel.mean_km)
+                    : undefined}
+                  tone="neutral"
+                />
+              </ul>
+
               {filter && (
                 <div className="hx-evac-filter" role="status">
                   <span>Highlighting <b>{filterLabel(filter)}</b> · {highlighted.toLocaleString()} {highlighted === 1 ? 'household' : 'households'} with {algo === 'naive' ? 'nearest-shelter' : 'Haven'} routing</span>
@@ -169,12 +387,13 @@ export default function EvacuationPreview() {
                 </div>
               )}
               <div className="hx-table-wrap">
-                <table className={`hx-table hx-compare sel-${algo}`}>
+                <table className={`hx-table hx-compare sel-${algo}`} aria-label="Nearest shelter and Haven plan comparison">
+                  <caption className="sr-only">Households, capacity and travel under the nearest-shelter baseline and the Haven plan. The selected plan is marked in its column header.</caption>
                   <thead>
                     <tr>
                       <th scope="col">Metric</th>
-                      <th scope="col" className="num c-naive">Nearest</th>
-                      <th scope="col" className="num c-personalized">Haven</th>
+                      <th scope="col" className="num c-naive">Nearest{algo === 'naive' && <span className="hx-sel">Selected</span>}</th>
+                      <th scope="col" className="num c-personalized">Haven{algo === 'personalized' && <span className="hx-sel">Selected</span>}</th>
                       <th scope="col" className="num">Change</th>
                     </tr>
                   </thead>
@@ -194,7 +413,29 @@ export default function EvacuationPreview() {
                   </tbody>
                 </table>
               </div>
-              <p className="small muted">Select a need to highlight the affected households on the map. The change column is Haven minus nearest shelter.</p>
+              <p className="small muted">Select a need to highlight the affected households on the map. The change column is Haven minus nearest shelter. Need rows are per-household compatibility mismatches; quantified resource deficits are listed above and are not added to them.</p>
+
+              <div className="hx-household-pick">
+                <label htmlFor="hx-household-pick">Inspect a household</label>
+                <select id="hx-household-pick" value={focusFamilyId ?? ''} onChange={(e) => focusHousehold(e.target.value)}>
+                  <option value="">All households</option>
+                  {preview.households.map((h) => (
+                    <option key={h.family_id} value={h.family_id}>Family {h.family_id} · {h.people} {h.people === 1 ? 'person' : 'people'}</option>
+                  ))}
+                </select>
+              </div>
+              {focusedHousehold && (
+                <HouseholdDetail
+                  household={focusedHousehold}
+                  algo={algo}
+                  shelterName={shelterName}
+                  onClear={() => setFocusFamilyId(null)}
+                />
+              )}
+
+              <SolverDiagnosticsPanel diagnostics={preview.diagnostics} />
+
+              {phase === 'active' && <div style={{ marginTop: 12 }}><ResidentViewLink /></div>}
             </>
           )}
         </section>
@@ -217,7 +458,95 @@ export default function EvacuationPreview() {
           </section>
         )}
       </aside>
-      {initiatingForCurrentDisaster && <InitiateHurricaneDialog onClose={() => setInitiating(null)} />}
+    </div>
+  )
+}
+
+function PlacementOutcomes({ metrics }: { metrics: EvacuationMetrics }) {
+  const tally = placementTally(metrics)
+  const deficits = resourceDeficitRows(metrics)
+  const value = (count: number | null) => (count == null ? 'Unknown' : count.toLocaleString())
+  const confirmedTone = !tally.reported
+    ? 'neutral'
+    : (tally.confirmed ?? 0) === metrics.households
+      ? 'good'
+      : (tally.requiresIntervention ?? 0) > 0 ? 'bad' : 'neutral'
+  return (
+    <>
+      <ul className="hx-evac-deltas" aria-label="Placement outcomes">
+        <DeltaCard
+          label="Confirmed placements"
+          value={value(tally.confirmed)}
+          sub={tally.reported ? `of ${metrics.households.toLocaleString()} households` : 'outcomes not reported'}
+          tone={confirmedTone}
+        />
+        <DeltaCard
+          label="Provisional placements"
+          value={value(tally.provisional)}
+          sub="awaiting confirmation"
+          tone="neutral"
+        />
+        <DeltaCard
+          label="Requires intervention"
+          value={value(tally.requiresIntervention)}
+          sub="no confirmed placement"
+          tone={(tally.requiresIntervention ?? 0) > 0 ? 'bad' : 'neutral'}
+        />
+      </ul>
+      <p className="small muted">
+        Each household appears in one outcome. Resource deficits: {formatDeficits(deficits)}. Deficits count units, not households.
+      </p>
+    </>
+  )
+}
+
+function DeltaCard({ label, value, sub, change, tone }: {
+  label: string
+  value: string
+  sub: string
+  change?: string
+  tone: 'good' | 'bad' | 'neutral'
+}) {
+  return (
+    <li className={`is-${tone}`}>
+      <span className="lbl">{label}</span>
+      <span className="val">{value}</span>
+      <span className="sub">{sub}{change ? ` · ${change}` : ''}</span>
+    </li>
+  )
+}
+
+function HouseholdDetail({ household, algo, shelterName, onClear }: {
+  household: EvacuationHousehold
+  algo: Algo
+  shelterName: (id: string | null) => string
+  onClear: () => void
+}) {
+  const destination = household[algo]
+  const needs = destination.unmet
+  return (
+    <div className="hx-household-detail" role="status">
+      <div className="r1">
+        <b>Family {household.family_id}</b>
+        <span className="small muted">{household.people} {household.people === 1 ? 'person' : 'people'} · {household.has_car ? 'has a car' : 'no car'}</span>
+      </div>
+      <p className="small">
+        {algo === 'naive' ? 'Nearest-shelter' : 'Haven'} destination:{' '}
+        <b>{destination.shelter_id ? shelterName(destination.shelter_id) : 'No shelter assigned'}</b>
+        {destination.distance_km != null ? ` · ${km(destination.distance_km)}` : ''}
+      </p>
+      {needs.length > 0 ? (
+        <div className="needs">
+          <span className="small muted">Not compatible here:</span>
+          {needs.map((need) => <span key={need} className="badge t-red">{unmetLabel(need)}</span>)}
+        </div>
+      ) : (
+        <p className="small muted">No compatibility mismatch is recorded at this destination.</p>
+      )}
+      {household.requirements.length > 0 && (
+        <p className="small muted">Recorded needs: {household.requirements.map((need) => requirementLabel(need)).join(', ')}.</p>
+      )}
+      <div><button type="button" className="btn btn-sm" onClick={onClear}>Clear household</button></div>
     </div>
   )
 }

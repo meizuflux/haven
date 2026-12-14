@@ -8,11 +8,13 @@ import type { CapabilityState, Requirement } from '../../resident/types';
 import { Icon, type IconName } from './Icon';
 import { useDash } from './parts';
 
-export type GlyphName = 'wheelchair' | 'paw' | 'child' | 'adult' | 'car' | 'power';
+export type GlyphName = 'wheelchair' | 'paw' | 'child' | 'adult' | 'car' | 'power' | 'refrigeration' | 'pickup';
 
 export function Glyph({ name, size = 24, color }: { name: GlyphName; size?: number; color: string }) {
   const p = { stroke: color, strokeWidth: 2, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const, fill: 'none' };
   if (name === 'power') return <Icon name="zap" size={size} color={color} />;
+  if (name === 'refrigeration') return <Icon name="thermometer" size={size} color={color} />;
+  if (name === 'pickup') return <Icon name="truck" size={size} color={color} />;
   return (
     <Svg width={size} height={size} viewBox="0 0 24 24" aria-hidden>
       {name === 'wheelchair' && <>
@@ -52,6 +54,7 @@ export const NEED_VISUAL: Record<Requirement, { glyph: GlyphName; short: string 
   pets: { glyph: 'paw', short: 'Pets welcome' },
   children: { glyph: 'child', short: 'Families' },
   poweredEquipment: { glyph: 'power', short: 'Backup power' },
+  refrigeration: { glyph: 'refrigeration', short: 'Refrigeration' },
 };
 
 const BADGE: Record<CapabilityState, { icon: IconName; word: string }> = {

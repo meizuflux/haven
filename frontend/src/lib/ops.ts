@@ -1,5 +1,5 @@
 import type { LiveApi } from '../api'
-import type { AlertPage, Family, Report, ReportStatus, Severity, Shelter } from '../api/types'
+import type { AlertPage, Family, PlacementStatus, Report, ReportStatus, Severity, Shelter } from '../api/types'
 import { shelterLevel, type ShelterLevel } from './format'
 
 export { shelterLevel }
@@ -21,6 +21,41 @@ export const REPORT_STATUS_TONE: Record<ReportStatus, string> = { received: 't-r
 // A report stays open until an operator resolves it.
 export const isOpen = (r: Pick<Report, 'status'>) => r.status !== 'resolved'
 export const isOpenHelp = (r: Pick<Report, 'status' | 'type'>) => r.type === 'need_help' && isOpen(r)
+
+/** Direct link to one report in the operator inbox. */
+export const reportLink = (id: string) => `/comms/reports?report=${encodeURIComponent(id)}`
+
+// Additive plan field. A missing or unknown value means "not reported"; it is
+// never presented as a confirmed placement.
+export const PLACEMENT_LABEL: Record<PlacementStatus, string> = {
+  confirmed: 'Placement confirmed',
+  provisional: 'Provisional placement',
+  requires_intervention: 'Needs intervention',
+}
+
+export const PLACEMENT_TONE: Record<PlacementStatus, string> = {
+  confirmed: 't-green',
+  provisional: 't-amber',
+  requires_intervention: 't-red',
+}
+
+export function placementStatus(value: unknown): PlacementStatus | null {
+  return value === 'confirmed' || value === 'provisional' || value === 'requires_intervention'
+    ? value
+    : null
+}
+
+/** A plan assignment only counts as confirmed support when the server says so. */
+export const isConfirmedPlacement = (status: PlacementStatus | null) => status === 'confirmed'
+
+/** Which report actions are valid for a status. Acknowledging is explicit. */
+export function reportActions(status: ReportStatus) {
+  return {
+    acknowledge: status === 'received',
+    resolve: status !== 'resolved',
+    reopen: status === 'resolved',
+  }
+}
 
 export function shelterTotals(shelters: Shelter[]) {
   const active = shelters.filter((s) => s.status !== 'closed')

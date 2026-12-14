@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react'
 import { useMap } from 'react-leaflet'
 import type { EvacuationHousehold, Requirement } from '../api/types'
-import { compact, type Algo } from '../lib/evac'
+import { compact, hasUnmet, type Algo } from '../lib/evac'
 
 // Canvas overlay for the evacuation simulation. One <canvas> is drawn every
 // animation frame from typed arrays; there is no per-household React state or
@@ -120,30 +120,35 @@ function buildModel(households: EvacuationHousehold[], pins: EvacPin[], algo: Al
   return m
 }
 
-function computeLit(m: Model, filter: EvacFilter): Uint8Array {
+function computeLit(m: Model, filter: EvacFilter, focusFamilyId: string | null): Uint8Array {
   const lit = new Uint8Array(m.n)
   m.households.forEach((h, i) => {
-    const unmet = h[m.algo].unmet
-    lit[i] = filter == null ? 1 : filter === 'any' ? (unmet.length > 0 ? 1 : 0) : unmet.includes(filter) ? 1 : 0
+    if (focusFamilyId) {
+      lit[i] = h.family_id === focusFamilyId ? 1 : 0
+      return
+    }
+    lit[i] = hasUnmet(h[m.algo], filter) ? 1 : 0
   })
   return lit
 }
 
 const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2)
 
-export default function EvacCanvas({ households, pins, algo, phase, onDone, filter }: {
+export default function EvacCanvas({ households, pins, algo, phase, onDone, filter, focusFamilyId = null }: {
   households: EvacuationHousehold[]
   pins: EvacPin[]
   algo: Algo
   phase: EvacPhase
   onDone: () => void
   filter: EvacFilter
+  focusFamilyId?: string | null
 }) {
   const map = useMap()
   const model = useMemo(() => buildModel(households, pins, algo), [households, pins, algo])
   const modelRef = useRef<Model>(model)
   const litRef = useRef<Uint8Array>(new Uint8Array(0))
   const filterRef = useRef<EvacFilter>(filter)
+  const focusRef = useRef<string | null>(focusFamilyId)
   const phaseRef = useRef<EvacPhase>(phase)
   const onDoneRef = useRef(onDone)
   onDoneRef.current = onDone
@@ -178,7 +183,7 @@ export default function EvacCanvas({ households, pins, algo, phase, onDone, filt
       if (!ctx) return false
       const m = modelRef.current
       const lit = litRef.current
-      const filtering = filterRef.current != null
+      const filtering = filterRef.current != null || focusRef.current != null
       const w = container.clientWidth
       const h = container.clientHeight
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
@@ -224,6 +229,18 @@ export default function EvacCanvas({ households, pins, algo, phase, onDone, filt
         }
       }
       ctx.globalAlpha = 1
+
+      // A selected household gets a ring so it can be found among the crowd.
+      const focusId = focusRef.current
+      if (focusId) {
+        const fi = m.households.findIndex((h) => h.family_id === focusId)
+        if (fi >= 0) {
+          ctx.beginPath(); ctx.arc(xs[fi], ys[fi], 9, 0, TWO_PI)
+          ctx.lineWidth = 2; ctx.strokeStyle = '#5b9cf0'; ctx.stroke()
+          ctx.beginPath(); ctx.arc(xs[fi], ys[fi], 13, 0, TWO_PI)
+          ctx.lineWidth = 1; ctx.strokeStyle = 'rgba(91,156,240,0.5)'; ctx.stroke()
+        }
+      }
 
       const finished = elapsed >= m.doneAt
       ctx.textAlign = 'center'
@@ -308,7 +325,7 @@ export default function EvacCanvas({ households, pins, algo, phase, onDone, filt
   // New data or algorithm: swap the model and redraw in the current phase (never restarts on its own).
   useEffect(() => {
     modelRef.current = model
-    litRef.current = computeLit(model, filterRef.current)
+    litRef.current = computeLit(model, filterRef.current, focusRef.current)
     ctl.current?.redraw()
   }, [model])
 
@@ -322,9 +339,16 @@ export default function EvacCanvas({ households, pins, algo, phase, onDone, filt
   // Highlight changes only redraw.
   useEffect(() => {
     filterRef.current = filter
-    litRef.current = computeLit(modelRef.current, filter)
+    litRef.current = computeLit(modelRef.current, filter, focusRef.current)
     ctl.current?.redraw()
   }, [filter])
+
+  // Household focus dims the other dots and draws a ring.
+  useEffect(() => {
+    focusRef.current = focusFamilyId
+    litRef.current = computeLit(modelRef.current, filterRef.current, focusFamilyId)
+    ctl.current?.redraw()
+  }, [focusFamilyId])
 
   return null
 }

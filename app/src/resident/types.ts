@@ -6,13 +6,24 @@ export type Answer = 'yes' | 'no' | 'unknown';
 /** What a shelter has reported about one capability. */
 export type CapabilityState = 'confirmed' | 'not_available' | 'unknown';
 
-export type Requirement = 'wheelchairEntrance' | 'pets' | 'children' | 'poweredEquipment';
+export type Requirement = 'wheelchairEntrance' | 'pets' | 'children' | 'poweredEquipment' | 'refrigeration';
+
+/** The coordination plan's placement confidence, when the service reports it. */
+export type PlacementStatus = 'confirmed' | 'provisional' | 'requires_intervention';
 
 export interface Household {
   id: string;
   adults: number;
   children: number;
   pets: boolean;
+  mobility: 'independent' | 'assisted' | 'wheelchair' | null;
+  stepFreeAccess: boolean | null;
+  equipmentPower: boolean | null;
+  refrigeration: boolean | null;
+  pickupRequired: boolean | null;
+  petCount: number | null;
+  /** True when the profile carries the structured requirement fields, even when they are explicitly unknown. */
+  structured: boolean;
   wheelchairEntrance: Answer;
   poweredEquipment: Answer;
   vehicle: Answer;
@@ -65,6 +76,7 @@ export interface Message {
   body: string;
   at: number;
   state: MessageState;
+  assistanceStatus?: 'received' | 'acknowledged' | 'resolved';
 }
 
 export interface SystemNotice {
@@ -116,6 +128,8 @@ export interface PlanGuidance {
 export interface Recommendation {
   /** recommended: a confirmed fit. unverified: the plan's shelter has warnings, unconfirmed or unmet needs. none: no destination. */
   status: 'recommended' | 'unverified' | 'none';
+  /** The plan's own placement confidence. Absent for older plans that do not report it. */
+  placement: PlacementStatus | null;
   /** The shelter selected by the coordination plan. Set whenever the plan assigned one, including when unverified. */
   destination: ShelterAssessment | null;
   alternatives: { assessment: ShelterAssessment; whyNot: string }[];

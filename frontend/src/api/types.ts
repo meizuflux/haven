@@ -29,8 +29,17 @@ export type ShelterStatus = Shelter['status']
 export type ResourceKey = keyof ShelterResources
 export type ResourceAvailability = ShelterResources[ResourceKey]
 
-export type Plan = Haven.ApiFamiliesFamilyIdPlanGetPlan.Http200.ResponseBody
+// Additive plan field (household lane). Absent or null means the server did
+// not report a placement status; it must not be read as confirmed.
+export type PlacementStatus = 'confirmed' | 'provisional' | 'requires_intervention'
+
+export type Plan = Haven.ApiFamiliesFamilyIdPlanGetPlan.Http200.ResponseBody & {
+  placement_status?: PlacementStatus | null
+}
 export type PlanPage = Haven.ApiDisastersDisasterIdPlansListPlans.Http200.ResponseBody
+export type PlanSummary = PlanPage['plans'][number] & {
+  placement_status?: PlacementStatus | null
+}
 export type PlanShelter = NonNullable<Plan['shelter']>
 export type PlanAlert = Plan['alerts'][number]
 
@@ -93,13 +102,21 @@ export type HurricaneStatus = {
 
 export type HurricaneInitiateInput = { name?: string; category?: number }
 
+// Canonical supports plus the spellings older records and the household lane
+// emit. `step_free_access` is the household field name for the canonical
+// `wheelchair_accessible` support; `wheelchair` is its legacy short name.
 export type Requirement =
   | 'medication'
   | 'medical_staff'
   | 'wheelchair_accessible'
+  | 'step_free_access'
+  | 'equipment_power'
+  | 'refrigeration'
+  | 'pickup_required'
   | 'pets'
   | 'child_friendly'
   | 'special_care'
+  | 'wheelchair'
 
 export type Destination = {
   shelter_id: string | null

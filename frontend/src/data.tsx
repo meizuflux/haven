@@ -11,7 +11,7 @@ import {
 import { api, ApiError, type LiveApi } from './api'
 import { useAuth } from './auth'
 import { isDemoMode } from './demo/mode'
-import { resetDemo as resetDemoStore, subscribeDemo } from './demo/store'
+import { resetDemoSession } from './api/live'
 import { resolveHurricanePhase, type HurricanePhaseState } from './lib/hurricane'
 import { nextSyncTime } from './lib/refresh'
 import type {
@@ -170,14 +170,6 @@ export function DataProvider({ children }: { children: ReactNode }) {
     return () => clearInterval(t)
   }, [disasterId, ready, refresh])
 
-  // Another tab, or the reset control, changed the browser-owned scenario in demo mode.
-  useEffect(() => {
-    if (!isDemoMode) return
-    return subscribeDemo((reason) => {
-      if (reason === 'external' || reason === 'reset') void refresh()
-    })
-  }, [refresh])
-
   // Run a mutation, then refresh everything so derived views stay consistent.
   const mutate = useCallback(
     async <T,>(fn: (client: LiveApi, disasterId: string) => Promise<T>): Promise<T> => {
@@ -208,7 +200,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       mutate,
       resetDemo: async () => {
         if (!isDemoMode) return
-        resetDemoStore()
+        await resetDemoSession()
         await refresh()
       },
     }
