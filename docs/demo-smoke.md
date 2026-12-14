@@ -75,6 +75,10 @@ The resident build is also compiled with `EXPO_PUBLIC_API_SAME_ORIGIN=1`, so its
 relative `/api/...` URLs against the page origin instead of `http://127.0.0.1:8000`. This is the
 one-origin contract required for both frames to share the demo cookie.
 
+Each run clears Metro's transform cache before the resident export. A stale cache can omit Expo
+Router's route context and emit a blank resident document (`No routes found`) even when the source
+and dependencies are unchanged, which otherwise appears as the resident iframe timing out.
+
 ## Session and database isolation
 
 The browser starts a temporary session with `POST /api/demo/session` and resets it with
@@ -104,7 +108,9 @@ variable unset keeps `expo start --web` at the root for local development.
 
 The harness asserts:
 
-1. The landing page exposes the operator and resident links, and **Try Haven** opens the demo shell.
+1. The landing page renders the seeded plan comparison and its stated trade-off, exposes exactly one
+   **Try Haven** entry point, a **How it works** anchor, and one **Source on GitHub** link, and its
+   skip link moves focus to the main content. It does not link directly to the resident view.
 2. The operator dashboard mounts at `/dashboard/` with no sign-in gate and shows **Issue evacuation
    order**.
 3. **Compare plans** reaches the live nearest-vs-personalized totals for the session.

@@ -215,7 +215,10 @@ function buildResident() {
   const bin = ensureNodeModules('app')
   const out = join(BUILD, 'resident')
   rmSync(out, { recursive: true, force: true })
-  run(join(bin, 'expo'), ['export', '--platform', 'web', '--output-dir', out, '--max-workers', expoWorkers()], {
+  // Clear Metro's transform cache before every export. A stale cache can omit Expo Router's route
+  // context and produce a blank resident document ("No routes found") even when the source and
+  // dependencies are unchanged, which surfaces as the resident iframe timing out.
+  run(join(bin, 'expo'), ['export', '--platform', 'web', '--clear', '--output-dir', out, '--max-workers', expoWorkers()], {
     cwd: join(REPO, 'app'),
     // One origin: explicit web demo mode, assets under /resident/, and API calls relative to the page origin.
     env: {
@@ -755,6 +758,23 @@ export async function main() {
       const links = await pageA.evaluate('Array.from(document.querySelectorAll("a")).map((a) => a.getAttribute("href"))')
       assert(links.includes('/demo/operator'), 'landing has no /demo/operator link from Try Haven')
       assert(!links.includes('/demo/resident'), 'landing still links directly to the resident view')
+      const repoLinks = links.filter((href) => href === 'https://github.com/meizuflux/haven')
+      assert(repoLinks.length === 1, `landing should have exactly one source link, found ${repoLinks.length}`)
+      const source = await pageA.evaluate(`(() => {
+        const link = Array.from(document.querySelectorAll('a')).find((a) => a.getAttribute('href') === 'https://github.com/meizuflux/haven')
+        return link ? { text: link.textContent.trim(), target: link.getAttribute('target') } : null
+      })()`)
+      assert(source?.text === 'Source on GitHub', `landing source link reads ${JSON.stringify(source?.text)}`)
+      assert(source?.target === '_blank', 'landing source link does not open in a new tab')
+      const skip = await pageA.evaluate(`(async () => {
+        const link = document.querySelector('a.lp-skip')
+        if (!link) return null
+        link.click()
+        await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))
+        return { href: link.getAttribute('href'), focused: document.activeElement?.id ?? '' }
+      })()`)
+      assert(skip?.href === '#main', 'landing skip link does not target main')
+      assert(skip?.focused === 'main', `landing skip link focuses ${JSON.stringify(skip?.focused)} instead of main`)
       const text = await pageA.text()
       const { rows, metrics } = await landingSummary(pageA)
       assert(!text.includes('Households with unmet needs'), 'landing still presents mismatches as unmet needs')
@@ -781,7 +801,7 @@ export async function main() {
       await pageA.waitFor('location.pathname === "/demo/operator"', { label: 'Try Haven route' })
       await waitFrame(pageA, DASH, 'Issue evacuation order')
       await pageA.screenshot(join(ARTIFACTS, '01-landing.png'))
-      return `Try Haven -> /demo/operator with ${seededTotals} household compatibility mismatches and ${interventionTotals} intervention placements`
+      return `Try Haven -> /demo/operator with ${seededTotals} household compatibility mismatches and ${interventionTotals} intervention placements; one source link and a skip link into main`
     })
 
     await check('operator dashboard mounts inside the demo shell', async () => {
@@ -887,7 +907,21 @@ export async function main() {
       await pageA.clickName('Issue order', { frame: DASH, within: DIALOG })
       await waitDialogGone(pageA, { frame: DASH })
       await waitFrame(pageA, DASH, 'Evacuation active')
-      await waitFrame(pageA, DASH, `${hurricaneName} · Cat ${hurricaneCategory}`)
+      // The combined status line is responsive: below 1440px the incident name and
+      // category sit in the accessible status label instead of the visible pill.
+      // Keep the same evidence by checking the status DOM and accessible name.
+      await pageA.waitFor(
+        `(() => {
+          const d = document.querySelector(${JSON.stringify(DASH)})?.contentDocument;
+          const status = d?.querySelector('[data-hx-status]');
+          if (!status || !d.body.innerText.includes('Evacuation active')) return false;
+          const text = status.textContent || '';
+          const label = status.getAttribute('aria-label') || '';
+          return text.includes(${JSON.stringify(`${hurricaneName} · Cat ${hurricaneCategory}`)})
+            && label.includes(${JSON.stringify(`${hurricaneName}, category ${hurricaneCategory}`)});
+        })()`,
+        { label: `active status identifies ${hurricaneName} category ${hurricaneCategory}`, timeoutMs: 45_000 },
+      )
       await pageA.screenshot(join(ARTIFACTS, '04-issued.png'))
       return `${broadcastTitle}; status active in the visitor session`
     })

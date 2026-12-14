@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
-import { ArrowRight } from 'lucide-react'
+import { ArrowRight, RefreshCw } from 'lucide-react'
 import type { EvacuationMetrics } from '../api/types'
 import { useData } from '../data'
 import { cap, fullTime, timeAgo } from '../lib/format'
+import { sectionState } from '../lib/refresh'
 import { SEV_TONE, isOpenHelp, needsAction, reportLink } from '../lib/ops'
 import { REQUIREMENTS, REQ_LABEL, canonicalRequirement, km, needTotals, requirementLabel, useEvacuationPreview } from '../lib/evac'
 import {
@@ -25,6 +26,7 @@ const REF_LINK: Record<string, (id: string) => string> = {
 
 const n = (v: number) => v.toLocaleString()
 const pct = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 100) : 0)
+const cleanError = (value: string) => value.replace(/\.+$/, '')
 
 // The headline placement figure is the confirmed count the backend reports,
 // never households minus compatibility mismatches. An absent outcome map is
@@ -48,7 +50,7 @@ export default function CommandCenter() {
   const active = phase === 'active'
   const peace = phase === 'peace'
   const unavailable = phase === 'unavailable'
-  const { preview, loading, error, reload } = useEvacuationPreview(d.disasterId)
+  const { preview, error, reload } = useEvacuationPreview(d.disasterId)
 
   // Refresh the charts when the phase flips or a shelter's capacity changes, not on every poll.
   const shelterKey = d.shelters.map((s) => `${s.id}:${s.status}:${s.capacity.total_people}:${s.capacity.available_people}`).join('|')
@@ -70,7 +72,18 @@ export default function CommandCenter() {
   const shelterName = (id: string) => d.shelters.find((s) => s.id === id)?.name ?? 'one shelter'
   const openShelters = d.shelters.filter((s) => s.status !== 'closed')
   const capacity = openShelters.reduce((t, s) => t + s.capacity.total_people, 0)
-  const chartState = error ? `Charts could not be loaded: ${error}` : !m ? (loading ? 'Loading…' : 'No data yet.') : null
+  const alertsOk = d.loadedSections.alerts && d.errors.alerts == null && !!d.alerts
+  const reportsOk = d.loadedSections.reports && d.errors.reports == null
+  const queueSourcesOk = alertsOk && reportsOk
+  const anyQueueSource = d.loadedSections.alerts || d.loadedSections.reports
+  const charts = sectionState(!!preview, error)
+  const chartStatus = charts === 'loading'
+    ? 'Loading charts…'
+    : charts === 'unavailable'
+      ? `Charts could not be loaded: ${cleanError(error ?? '')}.`
+      : charts === 'stale'
+        ? `Showing results from ${timeAgo(preview?.generated_at ?? null)}. The latest chart refresh failed: ${cleanError(error ?? '')}.`
+        : null
   const loadTitle = active ? 'Shelter load in the Haven plan' : peace ? 'Planned shelter load' : 'Shelter load'
   const loadSub = active
     ? 'Planned placements at each shelter against its capacity. Not confirmed arrivals.'
@@ -114,88 +127,134 @@ export default function CommandCenter() {
 
       {m && <PlacementOutcomesPanel metrics={m} />}
 
-      <div className="hx-cc-charts">
+      {chartStatus && (
+        <div className="hx-cc-chartbar">
+          <span role="status" aria-live="polite">{chartStatus}</span>
+          {(charts === 'unavailable' || charts === 'stale') && (
+            <button className="btn btn-sm" onClick={() => reload()}><RefreshCw size={13} aria-hidden="true" /> Retry charts</button>
+          )}
+        </div>
+      )}
+
+      <div className="hx-cc-charts" aria-busy={charts === 'loading'}>
         <section className="hx-panel hx-chart" aria-label={loadTitle}>
           <ChartHead title={loadTitle} sub={loadSub} />
-          {chartState ? <p className="muted">{chartState}</p> : m && <ShelterLoad metrics={m} />}
+          {m ? <ShelterLoad metrics={m} /> : <ChartPlaceholder loading={charts === 'loading'} />}
         </section>
 
         <section className="hx-panel hx-chart" aria-label="Needs coverage">
           <ChartHead title="Needs coverage" sub="Households with each listed need, and whether their assigned shelter is compatible" />
-          {chartState ? <p className="muted">{chartState}</p> : m && <NeedsCoverage metrics={m} />}
+          {m ? <NeedsCoverage metrics={m} /> : <ChartPlaceholder loading={charts === 'loading'} />}
         </section>
 
         <section className="hx-panel hx-chart" aria-label="Haven compared with nearest-shelter routing">
           <ChartHead title="Haven vs nearest shelter" sub="The same households and shelters, routed two ways"
             action={<Link to="/evacuation-preview">Compare plans <ArrowRight size={13} /></Link>} />
-          {chartState ? <p className="muted">{chartState}</p> : preview && <Comparison haven={preview.personalized} nearest={preview.naive} />}
+          {preview ? <Comparison haven={preview.personalized} nearest={preview.naive} /> : <ChartPlaceholder loading={charts === 'loading'} />}
         </section>
       </div>
 
       <div className="hx-cc-feeds three">
         <section className="hx-panel hx-feed">
           <div className="hx-panel-title"><h2>Needs action</h2><Link to="/alerts">All alerts <ArrowRight size={13} /></Link></div>
-          {d.errors.alerts ? <p className="muted">Alerts could not be loaded.</p>
-            : !d.alerts ? <p className="muted">Loading alerts…</p>
-              : queue.length === 0 ? <Empty>Nothing needs action right now.</Empty> : (
-                <ul className="hx-queue">
-                  {queue.slice(0, 6).map((q) => (
-                    <li key={q.key} className={`k-${q.kind}`}>
-                      <div>
-                        <div className="t">{q.title}</div>
-                        <div className="m">
-                          <span title={fullTime(q.when)}>{q.label}{q.when ? `, ${timeAgo(q.when)}` : ''}</span>
-                          <span className="acts">
-                            {q.report && <Link className="btn btn-sm" to={reportLink(q.report.id)}>Open report</Link>}
-                            {q.shelterId && <Link className="btn btn-sm" to={`/map?shelter=${encodeURIComponent(q.shelterId)}`}>Show shelter</Link>}
-                            {q.reportId && <Link className="btn btn-sm" to={`/map?report=${encodeURIComponent(q.reportId)}`}>Show on map</Link>}
-                            {q.familyId && <Link className="btn btn-sm" to={`/families/${encodeURIComponent(q.familyId)}`}>View family</Link>}
-                            {q.report && <ReportActions report={q.report} compact />}
-                          </span>
-                        </div>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              )}
+          {d.errors.alerts != null && (
+            <p className="hx-feed-note" role="status">
+              Alerts could not be updated{d.loadedSections.alerts ? '; the alert rows below are the last successful read' : ''}.
+            </p>
+          )}
+          {d.errors.reports != null && (
+            <p className="hx-feed-note" role="status">
+              Family reports could not be updated{d.loadedSections.reports ? '; report rows below may be stale' : ''}.
+            </p>
+          )}
+          {!anyQueueSource && d.errors.alerts == null && d.errors.reports == null ? (
+            <p className="muted">Loading the alert and family-report queues…</p>
+          ) : queue.length === 0 ? (
+            queueSourcesOk
+              ? <Empty>Nothing needs action right now. Both the alert and family-report queues loaded successfully.</Empty>
+              : <Empty>No items appear in the sources that loaded. Check the unavailable source above or retry the dashboard.</Empty>
+          ) : (
+            <ul className="hx-queue">
+              {queue.slice(0, 6).map((q) => (
+                <li key={q.key} className={`k-${q.kind}`}>
+                  <div>
+                    <div className="t">{q.title}</div>
+                    <div className="m">
+                      <span title={fullTime(q.when)}>{q.label}{q.when ? `, ${timeAgo(q.when)}` : ''}</span>
+                      <span className="acts">
+                        {q.report && <Link className="btn btn-sm" to={reportLink(q.report.id)}>Open report</Link>}
+                        {q.shelterId && <Link className="btn btn-sm" to={`/map?shelter=${encodeURIComponent(q.shelterId)}`}>Show shelter</Link>}
+                        {q.reportId && <Link className="btn btn-sm" to={`/map?report=${encodeURIComponent(q.reportId)}`}>Show on map</Link>}
+                        {q.familyId && <Link className="btn btn-sm" to={`/families/${encodeURIComponent(q.familyId)}`}>View family</Link>}
+                        {q.report && <ReportActions report={q.report} compact />}
+                      </span>
+                    </div>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
           {queue.length > 6 && <p className="small muted" style={{ marginTop: 8 }}>{queue.length - 6} more in Alerts and Family reports.</p>}
         </section>
 
         <section className="hx-panel hx-feed">
-          <div className="hx-panel-title"><h2>Recent broadcasts</h2><Link to="/comms/broadcasts">All broadcasts <ArrowRight size={13} /></Link></div>
-          {recent.length === 0 ? <Empty>No broadcasts sent yet.</Empty> : (
-            <div className="hx-casts">
-              {recent.map((u) => (
-                <div key={u.id} className="hx-cast">
-                  <div className="r1"><span className={`badge ${SEV_TONE[u.severity]}`}>{cap(u.severity)}</span><strong>{u.title}</strong></div>
-                  <div className="r2">
-                    <span>{u.target?.type === 'shelter' ? `Families assigned to ${shelterName(u.target.shelter_id)}` : 'All families'}</span>
-                    <span title={fullTime(u.published_at)}>{timeAgo(u.published_at)}</span>
-                  </div>
-                </div>
-              ))}
-            </div>
+          <div className="hx-panel-title">
+            <h2>Recent broadcasts</h2>
+            <span className="hx-feed-meta">
+              <FeedState loaded={d.loadedSections.updates} error={d.errors.updates} />
+              <Link to="/comms/broadcasts">All broadcasts <ArrowRight size={13} /></Link>
+            </span>
+          </div>
+          {d.errors.updates != null && (
+            <p className="hx-feed-note" role="status">
+              Broadcasts could not be updated{d.loadedSections.updates ? '; showing the last successful list' : ''}: {cleanError(d.errors.updates)}.
+            </p>
           )}
+          {!d.loadedSections.updates ? (d.errors.updates == null && <p className="muted">Loading broadcasts…</p>)
+            : recent.length === 0 ? <Empty>No broadcasts sent yet.</Empty> : (
+              <div className="hx-casts">
+                {recent.map((u) => (
+                  <div key={u.id} className="hx-cast">
+                    <div className="r1"><span className={`badge ${SEV_TONE[u.severity]}`}>{cap(u.severity)}</span><strong>{u.title}</strong></div>
+                    <div className="r2">
+                      <span>{u.target?.type === 'shelter' ? `Families assigned to ${shelterName(u.target.shelter_id)}` : 'All families'}</span>
+                      <span title={fullTime(u.published_at)}>{timeAgo(u.published_at)}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
         </section>
 
         <section className="hx-panel hx-feed">
-          <div className="hx-panel-title"><h2>Activity</h2><span className="small muted">Live</span></div>
-          {d.activity.length === 0 ? <Empty>No activity yet.</Empty> : (
-            <ol className="hx-timeline">
-              {d.activity.slice(0, 10).map((a) => {
-                const link = REF_LINK[a.ref?.kind]
-                return (
-                  <li key={a.id}>
-                    <span className={`dot c-${a.type.split('_')[0]}`} aria-hidden="true" />
-                    <div>
-                      {link ? <Link to={link(a.ref.id)}>{a.summary}</Link> : a.summary}
-                      <div className="meta" title={fullTime(a.created_at)}>{timeAgo(a.created_at)}, {a.actor?.name || 'System'}</div>
-                    </div>
-                  </li>
-                )
-              })}
-            </ol>
+          <div className="hx-panel-title">
+            <h2>Activity</h2>
+            <span className="hx-feed-meta">
+              <FeedState loaded={d.loadedSections.activity} error={d.errors.activity} />
+            </span>
+          </div>
+          {d.errors.activity != null && (
+            <p className="hx-feed-note" role="status">
+              Activity could not be updated{d.loadedSections.activity ? '; showing the last successful list' : ''}: {cleanError(d.errors.activity)}.
+            </p>
           )}
+          {!d.loadedSections.activity ? (d.errors.activity == null && <p className="muted">Loading activity…</p>)
+            : d.activity.length === 0 ? <Empty>No activity yet.</Empty> : (
+              <ol className="hx-timeline">
+                {d.activity.slice(0, 10).map((a) => {
+                  const link = REF_LINK[a.ref?.kind]
+                  return (
+                    <li key={a.id}>
+                      <span className={`dot c-${a.type.split('_')[0]}`} aria-hidden="true" />
+                      <div>
+                        {link ? <Link to={link(a.ref.id)}>{a.summary}</Link> : a.summary}
+                        <div className="meta" title={fullTime(a.created_at)}>{timeAgo(a.created_at)}, {a.actor?.name || 'System'}</div>
+                      </div>
+                    </li>
+                  )
+                })}
+              </ol>
+            )}
         </section>
       </div>
     </div>
@@ -220,6 +279,18 @@ function ChartHead({ title, sub, action }: { title: string; sub: string; action?
       {action}
     </div>
   )
+}
+
+function ChartPlaceholder({ loading }: { loading: boolean }) {
+  return <p className="muted">{loading ? 'Loading…' : 'Charts are unavailable until the preview request succeeds. Use Retry charts above.'}</p>
+}
+
+function FeedState({ loaded, error }: { loaded: boolean; error: string | null }) {
+  const state = sectionState(loaded, error)
+  if (state === 'stale') return <span className="badge t-amber" title={error ?? undefined}>Stale</span>
+  if (state === 'unavailable') return <span className="badge t-red" title={error ?? undefined}>Unavailable</span>
+  if (state === 'loading') return <span className="badge t-muted">Loading…</span>
+  return <span className="badge t-green">Live</span>
 }
 
 // One bar per shelter on a shared scale: the faint track is capacity, the fill is assigned people.
