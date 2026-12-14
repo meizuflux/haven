@@ -1,5 +1,6 @@
 """Contract coverage for relief resources and operator announcements."""
 
+import json
 import sqlite3
 
 import pytest
@@ -77,6 +78,7 @@ def test_relief_resources_and_merge(relief_client):
     shelter = response.json()
     assert shelter["id"].startswith("shelter_")
     assert shelter["updated_at"].endswith("Z")
+    assert shelter["capacity"]["accessible_spaces"] is None
     assert client.get("/api/shelters", params={"disaster_id": "active"}).json() == {
         "shelters": [shelter]
     }
@@ -93,7 +95,14 @@ def test_relief_resources_and_merge(relief_client):
     )
     assert response.status_code == 200, response.text
     updated = response.json()
-    assert updated["capacity"] == {"available_people": 12, "total_people": 100}
+    assert updated["capacity"] == {
+        "accessible_spaces": None,
+        "available_people": 12,
+        "pet_spaces": None,
+        "powered_spaces": None,
+        "refrigerated_spaces": None,
+        "total_people": 100,
+    }
     assert updated["resources"] == shelter["resources"] | {"water": "limited"}
     assert updated["capabilities"] == shelter["capabilities"] | {"special_care_notes": None}
     assert updated["location"] == {"latitude": 28.0, "longitude": -82.45}
@@ -122,6 +131,8 @@ def test_relief_authorization_and_validation(relief_client):
         {"location": {"latitude": 91, "longitude": 0}},
         {"capacity": {"total_people": 20, "available_people": 21}},
         {"capacity": {"total_people": -1, "available_people": 0}},
+        {"capacity": {"total_people": 10, "available_people": 5, "accessible_spaces": -1}},
+        {"capacity": {"total_people": 10, "available_people": 5, "pet_spaces": True}},
         {"resources": {"water": "plentiful"}},
         {"name": " "},
         {"status": "nonsense"},
@@ -152,9 +163,84 @@ def test_relief_authorization_and_validation(relief_client):
         json={"capacity": {"total_people": 1}},
     )
     assert reduced.status_code == 200, reduced.text
-    assert reduced.json()["capacity"] == {"total_people": 1, "available_people": 1}
+    assert reduced.json()["capacity"] == {
+        "accessible_spaces": None,
+        "available_people": 1,
+        "pet_spaces": None,
+        "powered_spaces": None,
+        "refrigerated_spaces": None,
+        "total_people": 1,
+    }
     assert client.get("/api/shelters").status_code == 400
     assert client.get("/api/shelters", params={"disaster_id": "missing"}).status_code == 404
+
+
+def test_shelter_support_capacity_round_trip_and_legacy_records(relief_client):
+    client, headers = relief_client
+    capacity = {
+        "total_people": 80,
+        "available_people": 40,
+        "accessible_spaces": 0,
+        "powered_spaces": 3,
+        "refrigerated_spaces": None,
+        "pet_spaces": 2,
+    }
+    response = client.post(
+        "/api/shelters",
+        headers=headers["operator"],
+        json=shelter_data(capacity=capacity),
+    )
+    assert response.status_code == 201, response.text
+    shelter = response.json()
+    assert shelter["capacity"] == capacity
+    updated = client.patch(
+        f"/api/shelters/{shelter['id']}",
+        headers=headers["operator"],
+        json={"capacity": {"refrigerated_spaces": 0, "accessible_spaces": None}},
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["capacity"] == capacity | {
+        "refrigerated_spaces": 0,
+        "accessible_spaces": None,
+    }
+    for invalid in (
+        {"accessible_spaces": -1},
+        {"powered_spaces": True},
+        {"pet_spaces": 1.5},
+        {"refrigerated_spaces": True},
+    ):
+        response = client.patch(
+            f"/api/shelters/{shelter['id']}",
+            headers=headers["operator"],
+            json={"capacity": invalid},
+        )
+        assert response.status_code == 400, (invalid, response.text)
+
+    with sqlite3.connect(database_path()) as connection:
+        connection.execute(
+            "INSERT INTO shelters (id, disaster_id, name, address, latitude, longitude, status, "
+            "capacity_json, capabilities_json, resources_json, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "shelter_legacy",
+                "active",
+                "Legacy Center",
+                "2 Old Road",
+                27.9,
+                -82.4,
+                "open",
+                json.dumps({"total_people": 20, "available_people": 20}),
+                json.dumps({"pets_allowed": False}),
+                json.dumps({"food": "unknown"}),
+                "2026-01-01T00:00:00Z",
+            ),
+        )
+    legacy = next(
+        row
+        for row in client.get("/api/shelters", params={"disaster_id": "active"}).json()["shelters"]
+        if row["id"] == "shelter_legacy"
+    )
+    assert legacy["capacity"] == {"total_people": 20, "available_people": 20}
 
 
 def test_official_updates(relief_client):

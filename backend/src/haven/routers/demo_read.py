@@ -17,6 +17,7 @@ from litestar.params import FromPath, QueryParameter
 
 from haven.api_common import error, require_disaster
 from haven.db import connect_to, demo_database_path
+from haven.demo_data import DEMO_SEED_VERSION
 from haven.openapi import (
     AlertPage,
     DisasterList,
@@ -62,13 +63,13 @@ async def demo_connect():
             connection = await stack.enter_async_context(connect_to(path, readonly=True))
             marker = await (
                 await connection.execute(
-                    "SELECT 1 FROM demo_seed WHERE disaster_id = ?", (DEMO_DISASTER_ID,)
+                    "SELECT seed_version FROM demo_seed WHERE disaster_id = ?", (DEMO_DISASTER_ID,)
                 )
             ).fetchone()
         except apsw.Error:
             marker = None
             connection = None
-        if connection is None or marker is None:
+        if connection is None or marker is None or marker[0] != DEMO_SEED_VERSION:
             error(404, "demo_not_configured", "The public demo is not configured on this server.")
         yield connection
 

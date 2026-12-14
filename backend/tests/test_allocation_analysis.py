@@ -9,7 +9,9 @@ from haven.allocation_analysis import (
     database_inputs,
     distribution,
     main,
+    run_case,
     scenario_shelters,
+    search_conclusion,
 )
 from haven.allocation_policy import AllocationDiagnostics, allocate_disaster
 from haven.demo_data import DEMO_DISASTER_ID, DEMO_LOCATIONS
@@ -95,6 +97,135 @@ def test_search_diagnostics_distinguish_timeout_from_optimum():
     assert evidence.status == "TIME_LIMIT"
     assert evidence.initial_score == evidence.final_score
     assert evidence.elapsed_seconds >= 0
+    assert search_conclusion(evidence.status) == "timed_out_or_unknown"
+    assert search_conclusion("OPTIMAL") == "proven_optimal"
+    assert search_conclusion("FEASIBLE") == "feasible_not_proven"
+    assert search_conclusion("NO_DESTINATION") == "no_search"
+
+
+def test_analyze_reports_resource_deficits_and_intervention_outcomes():
+    person = household()
+    person["needs"] = {
+        "pets": True,
+        "pet_count": 1,
+        "mobility": "wheelchair",
+        "step_free_access": False,
+        "equipment_power": False,
+        "refrigeration": False,
+    }
+    shelter = site()
+    shelter["allocation_budget"] = 10
+    shelter["capacity"] = {
+        "total_people": 10,
+        "accessible_spaces": 0,
+        "powered_spaces": 0,
+        "refrigerated_spaces": 0,
+        "pet_spaces": 1,
+    }
+    metrics, _ = analyze([person], [shelter], {"family": shelter})
+    assert metrics["resource_deficits"] == {
+        "accessible_spaces": 1,
+        "powered_spaces": 0,
+        "refrigerated_spaces": 0,
+        "pet_spaces": 0,
+    }
+    assert metrics["placement_outcomes"] == {"requires_intervention": 1}
+    assert "accessible_spaces_shortage" in metrics["placement_reasons"]
+
+
+def test_analyze_keeps_unknown_resource_counts_provisional_without_deficits():
+    person = household()
+    person["needs"] = {"pets": False, "mobility": "assisted"}
+    shelter = site()
+    shelter["allocation_budget"] = 10
+    shelter["capacity"] = {"total_people": 10}
+    metrics, _ = analyze([person], [shelter], {"family": shelter})
+    assert metrics["resource_deficits"] == {
+        "accessible_spaces": 0,
+        "powered_spaces": 0,
+        "refrigerated_spaces": 0,
+        "pet_spaces": 0,
+    }
+    assert metrics["placement_outcomes"] == {"provisional": 1}
+    assert metrics["placement_reasons"] == {"accessible_spaces_unknown": 1}
+
+
+def test_run_case_reports_nearest_runtime_and_timeout_conclusion():
+    person = household()
+    shelter = site()
+    evidence, _ = run_case([person], [shelter], {}, "headroom", 0, stable=True)
+    assert evidence["stable"] is True
+    assert evidence["nearest_runtime_seconds"] >= 0
+    assert evidence["runtime_seconds"] >= 0
+    assert evidence["search"]["conclusion"] in {"proven_optimal", "timed_out_or_unknown"}
+    assert evidence["nearest_metrics"]["households"] == 1
+    assert "resource_deficits" in evidence["nearest_metrics"]
+    # An invalid profile is still rejected rather than silently ignored.
+    import pytest
+
+    with pytest.raises(ValueError):
+        run_case([person], [shelter], {}, "nearest", 0)
+
+
+def test_cli_fixture_uses_identical_inputs_and_merges_baseline(tmp_path):
+    person = household()
+    shelter = site()
+    shelter["allocation_budget"] = 10
+    shelter["capacity"]["total_people"] = 10
+    fixture = {
+        "cases": [
+            {
+                "seed": 42,
+                "scenario": "base",
+                "families": [person],
+                "shelters": [shelter],
+                "previous": {},
+            }
+        ]
+    }
+    fixture_path = tmp_path / "fixture.json"
+    fixture_path.write_text(json.dumps(fixture))
+    baseline_metrics, _ = analyze([person], [shelter], {"family": shelter})
+    baseline = {
+        "cases": [
+            {
+                "seed": 42,
+                "scenario": "base",
+                "profile": "balanced",
+                "metrics": baseline_metrics,
+                "search": {"status": "STORED", "conclusion": "stored_only"},
+            }
+        ]
+    }
+    baseline_path = tmp_path / "baseline.json"
+    baseline_path.write_text(json.dumps(baseline))
+    output = tmp_path / "out"
+    assert (
+        main(
+            [
+                "--fixture",
+                str(fixture_path),
+                "--baseline",
+                str(baseline_path),
+                "--profiles",
+                "balanced",
+                "--seconds",
+                "0",
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    report = json.loads((output / "report.json").read_text())
+    assert report["fixture_sha256"]
+    assert report["baseline_matched_cases"] == 1
+    assert report["cases"][0]["baseline"]["metrics"]["households"] == 1
+    rendered = (output / "report.md").read_text()
+    assert "Original revision 33bca099 versus revised policy" in rendered
+    assert "Revised `balanced` policy versus nearest shelter" in rendered
+    assert "Search diagnostics" in rendered
+    assert "provisional" in rendered.casefold() or "resource" in rendered
 
 
 def test_cli_writes_analyzable_reports_without_seeding_database(tmp_path, monkeypatch):

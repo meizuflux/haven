@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import re
 import secrets
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import uuid4
@@ -39,11 +40,36 @@ class AuthenticatedUser(msgspec.Struct, frozen=True):
     role: Literal["family", "operator"]
 
 
+_request_user: ContextVar[AuthenticatedUser | None] = ContextVar("haven_request_user", default=None)
+
+
+def set_request_user(user: AuthenticatedUser | None):
+    """Bind an identity for the current demo request, returning a context token."""
+    return _request_user.set(user)
+
+
+def reset_request_user(token) -> None:
+    """Restore the identity binding that preceded ``set_request_user``."""
+    _request_user.reset(token)
+
+
 def get_authenticated_user(connection: ASGIConnection) -> AuthenticatedUser:
+    scoped_user = _request_user.get()
+    if scoped_user is not None:
+        return scoped_user
     user = connection.user
     if not isinstance(user, AuthenticatedUser):
         raise NotAuthorizedException("Authentication required.")
     return user
+
+
+def optional_authenticated_user(connection: ASGIConnection) -> AuthenticatedUser | None:
+    """The scoped demo identity, a bearer identity, or None for an anonymous request."""
+    scoped_user = _request_user.get()
+    if scoped_user is not None:
+        return scoped_user
+    user = connection.user
+    return user if isinstance(user, AuthenticatedUser) else None
 
 
 def authenticated_guard(connection: ASGIConnection, _: BaseRouteHandler) -> None:
@@ -91,7 +117,7 @@ def verify_password(password: str, encoded: str) -> bool:
         return False
     try:
         return _PASSWORD_HASHER.verify(encoded, password)
-    except (InvalidHashError, VerificationError):
+    except InvalidHashError, VerificationError:
         return False
 
 
@@ -155,6 +181,12 @@ class DatabaseTokenAuthMiddleware(AbstractAuthenticationMiddleware):
     """Resolve optional opaque bearer tokens into Litestar's request user/auth."""
 
     async def authenticate_request(self, connection: ASGIConnection) -> AuthenticationResult:
+        # Demo routes use their own scoped cookie and disposable database. Never resolve a
+        # bearer token against the application database for them, and never let a normal token
+        # grant access to the demo surface.
+        path = connection.scope.get("path", "")
+        if path == "/api/demo" or path.startswith("/api/demo/"):
+            return AuthenticationResult(user=None, auth=None)
         authorization = connection.headers.get("authorization", "")
         if not authorization:
             return AuthenticationResult(user=None, auth=None)

@@ -110,6 +110,30 @@ CREATE TABLE IF NOT EXISTS broadcast_targets (
         );
         """,
     ),
+    (
+        6,
+        """
+        -- Household requirements and finite shelter resources are additive keys
+        -- inside existing JSON documents, so no table or column changes are
+        -- needed and legacy documents are never rewritten. This migration only
+        -- adds the resident report-history index; create the table defensively
+        -- for databases initialized before it became part of the base schema.
+        CREATE TABLE IF NOT EXISTS reports (
+            id TEXT PRIMARY KEY,
+            family_id TEXT NOT NULL REFERENCES families(id),
+            type TEXT NOT NULL,
+            message TEXT NOT NULL,
+            latitude REAL CHECK (latitude BETWEEN -90 AND 90),
+            longitude REAL CHECK (longitude BETWEEN -180 AND 180),
+            client_request_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE (family_id, client_request_id)
+        );
+        CREATE INDEX IF NOT EXISTS reports_family_created_idx
+            ON reports(family_id, created_at DESC, id DESC);
+        """,
+    ),
 )
 
 

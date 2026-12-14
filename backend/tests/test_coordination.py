@@ -775,17 +775,17 @@ def test_failed_automatic_reallocation_rolls_back_profile_and_reservations(
     seed_shelter(database, "only", available=10)
     original = generate(client).json()
     assert original["capacity_reserved"] is True
-    original_recompute = family_routes.recompute_disasters
+    original_recompute = family_routes.recompute_after_edit
 
     async def fail_reallocation(connection, disaster_ids):
         raise RuntimeError("injected allocation failure")
 
-    monkeypatch.setattr(family_routes, "recompute_disasters", fail_reallocation)
+    monkeypatch.setattr(family_routes, "recompute_after_edit", fail_reallocation)
     response = client.patch(
         "/api/families/family", headers=headers(), json={"location": {"latitude": 29}}
     )
     assert response.status_code == 500
-    monkeypatch.setattr(family_routes, "recompute_disasters", original_recompute)
+    monkeypatch.setattr(family_routes, "recompute_after_edit", original_recompute)
 
     assert (
         client.get("/api/families/family", headers=headers()).json()["location"]["latitude"] == 28
@@ -1089,7 +1089,12 @@ def test_alert_feed_capacity_resolution_and_access(coordination_client):
         ).status_code
         == 200
     )
-    assert client.get(url, headers=headers("operator")).json()["alerts"] == []
+    remaining = client.get(url, headers=headers("operator")).json()["alerts"]
+    assert not any(
+        alert["code"] in {"shelter_capacity_overflow", "shelter_water_unavailable"}
+        for alert in remaining
+    )
+    assert [alert["code"] for alert in remaining] == ["placement_provisional"]
 
 
 def test_alert_feed_uses_only_latest_plan(coordination_client):
@@ -1097,14 +1102,18 @@ def test_alert_feed_uses_only_latest_plan(coordination_client):
     assert generate(client).status_code == 200
     url = "/api/disasters/disaster/alerts"
     first = client.get(url, headers=headers("operator")).json()["alerts"]
-    assert len(first) == 1
-    assert first[0]["code"] == "no_open_shelter"
+    assert [alert["code"] for alert in first] == [
+        "no_open_shelter",
+        "placement_requires_intervention",
+    ]
     assert first[0]["family_id"] == "family"
     assert (
         client.post("/api/shelters", headers=headers("operator"), json=api_shelter()).status_code
         == 201
     )
-    assert client.get(url, headers=headers("operator")).json()["alerts"] == []
+    latest = client.get(url, headers=headers("operator")).json()["alerts"]
+    assert [alert["code"] for alert in latest] == ["placement_provisional"]
+    assert latest[0]["family_id"] == "family"
     schema = client.get("/schema/openapi.json").json()
     assert schema["paths"]["/api/disasters/{disaster_id}/alerts"]["get"]["security"] == [
         {"BearerAuth": []}
@@ -1127,7 +1136,9 @@ def test_adding_closer_shelter_moves_existing_family_and_releases_capacity(coord
     current = client.get("/api/families/family/plan", headers=headers()).json()
     assert current["shelter"]["id"] == new_id
     assert current["version"] == initial["version"] + 1
-    assert not current["alerts"]
+    assert current["placement_status"] == "provisional"
+    assert [alert["code"] for alert in current["alerts"]] == ["placement_provisional"]
+    assert "pet_spaces_unknown" in current["alerts"][0]["message"]
     with sqlite3.connect(database) as connection:
         assert dict(
             connection.execute("SELECT family_id, shelter_id FROM current_assignments")

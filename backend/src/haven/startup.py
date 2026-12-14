@@ -1,6 +1,6 @@
 """Application startup orchestration for database setup and reconciliation."""
 
-from haven.allocation import recompute_disasters
+from haven.allocation import recompute_inactive
 from haven.db import connect, initialize_schema
 from haven.migrations import migrate_database, validate_schema_version
 
@@ -19,7 +19,7 @@ async def initialize_database() -> None:
             disasters = await (
                 await connection.execute("SELECT id FROM disasters ORDER BY id")
             ).fetchall()
-            await recompute_disasters(connection, (row[0] for row in disasters))
+            await recompute_inactive(connection, (row[0] for row in disasters))
             await connection.execute("COMMIT")
         except BaseException:
             await connection.execute("ROLLBACK")

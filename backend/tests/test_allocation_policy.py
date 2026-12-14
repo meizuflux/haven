@@ -1,6 +1,6 @@
 from copy import deepcopy
 
-from haven.allocation_policy import allocate_disaster
+from haven.allocation_policy import AllocationDiagnostics, allocate_disaster
 
 
 def family(identity, size, latitude):
@@ -54,6 +54,11 @@ def test_allocator_policy_avoids_unhelpful_moves_without_mutating_inputs():
 def choices(families, shelters, previous=None, **kwargs):
     assigned, remaining = allocate_disaster(families, shelters, previous or {}, **kwargs)
     return {key: value["id"] if value else None for key, value in assigned.items()}, remaining
+
+
+def assignment(families, shelters, previous=None, **kwargs):
+    """Full shelter dictionaries for outcome checks, not just ids."""
+    return allocate_disaster(families, shelters, previous or {}, **kwargs)[0]
 
 
 def test_reassigns_incumbent_to_use_space_instead_of_overflow():
@@ -316,3 +321,231 @@ def test_balance_cannot_take_away_required_support():
     pets, general = shelter("pets", 0, 1), shelter("general", 1, 100)
     pets["capabilities"]["pets_allowed"] = True
     assert choices([person], [pets, general])[0] == {"f": "pets"}
+
+
+def test_quantified_resource_shortage_is_avoided_before_travel():
+    families = [
+        family("a", 1, 0) | {"needs": {"mobility": "wheelchair"}},
+        family("b", 1, 0) | {"needs": {"step_free_access": True}},
+    ]
+    near, far = shelter("near", 0, 5), shelter("far", 1, 5)
+    for site in (near, far):
+        site["capacity"]["accessible_spaces"] = 1
+    assigned, _ = choices(families, [near, far])
+    # One accessible space each: the capacity objective outranks shorter travel.
+    assert sorted(assigned.values()) == ["far", "near"]
+
+
+def test_zero_quantified_resource_is_unsupported_and_requires_intervention():
+    from haven.allocation_policy import compatibility_mismatches, placement_outcomes
+
+    person = family("f", 1, 0) | {"needs": {"mobility": "wheelchair"}}
+    site = shelter("only", 0, 5)
+    site["capacity"]["accessible_spaces"] = 0
+    assert compatibility_mismatches(person, site) == ["accessible_spaces"]
+    assert choices([person], [site])[0] == {"f": "only"}
+    outcomes = placement_outcomes([person], [site], assignment([person], [site]))
+    assert outcomes["f"] == {
+        "placement_status": "requires_intervention",
+        "reasons": ["accessible_spaces_shortage"],
+    }
+
+
+def test_unknown_resource_count_is_provisional_not_confirmed():
+    from haven.allocation_policy import placement_outcomes
+
+    person = family("f", 1, 0) | {"needs": {"equipment_power": True}}
+    site = shelter("only", 0, 5)
+    outcomes = placement_outcomes([person], [site], assignment([person], [site]))
+    assert outcomes["f"] == {
+        "placement_status": "provisional",
+        "reasons": ["powered_spaces_unknown"],
+    }
+
+
+def test_unknown_pet_count_is_never_invented_or_confirmed():
+    from haven.allocation_policy import placement_outcomes, resource_deficits
+
+    person = family("f", 1, 0) | {"needs": {"pets": True, "pet_count": None}}
+    site = shelter("only", 0, 5)
+    site["capacity"]["pet_spaces"] = 2
+    site["capabilities"]["pets_allowed"] = True
+    outcomes = placement_outcomes([person], [site], assignment([person], [site]))
+    assert outcomes["f"] == {
+        "placement_status": "provisional",
+        "reasons": ["pet_spaces_demand_unknown"],
+    }
+    with_count = person | {"needs": {"pets": True, "pet_count": 2}}
+    assert placement_outcomes([with_count], [site], {"f": site})["f"] == {
+        "placement_status": "confirmed",
+        "reasons": [],
+    }
+    assert resource_deficits([person], [site], {"f": site})["pet_spaces"] == 0
+
+
+def test_explicit_pickup_request_stays_pending_without_transport_confirmation():
+    from haven.allocation_policy import placement_outcomes
+
+    person = family("f", 1, 0) | {"needs": {"pickup_required": True}}
+    site = shelter("only", 0, 5)
+    assigned = assignment([person], [site])
+    assert assigned == {"f": site}
+    assert placement_outcomes([person], [site], assigned)["f"] == {
+        "placement_status": "provisional",
+        "reasons": ["pickup_pending"],
+    }
+    for value in (False, None):
+        settled = family("f", 1, 0) | {"needs": {"pickup_required": value}}
+        assert placement_outcomes([settled], [site], {"f": site})["f"] == {
+            "placement_status": "confirmed",
+            "reasons": [],
+        }
+
+
+def test_confirmed_resource_demand_outranks_unknown_demand_and_prior_travel():
+    from haven.allocation_policy import placement_outcomes, resource_deficits
+
+    confirmed = family("confirmed", 1, 0) | {"needs": {"pets": True, "pet_count": 2}}
+    unknown = family("unknown", 1, 1) | {"needs": {"pets": True, "pet_count": None}}
+    near, far = shelter("near", 0, 5), shelter("far", 1, 5)
+    near["capacity"]["pet_spaces"] = 1
+    far["capacity"]["pet_spaces"] = 2
+    for site in (near, far):
+        site["capabilities"]["pets_allowed"] = True
+    families, shelters = [confirmed, unknown], [near, far]
+    previous = {"confirmed": "near", "unknown": "near"}
+    # The seed, the bounded solver and stable retention must all move the known
+    # two-pet demand to the two-space shelter; the unknown request never becomes
+    # invented stock and stays provisional instead of forcing a false overflow.
+    for options in ({}, {"max_solve_seconds": 0}, {"stable": True}):
+        assigned = assignment(families, shelters, previous, **options)
+        assert assigned["confirmed"]["id"] == "far"
+        assert resource_deficits(families, shelters, assigned)["pet_spaces"] == 0
+        outcomes = placement_outcomes(families, shelters, assigned)
+        assert outcomes["confirmed"]["placement_status"] == "confirmed"
+        assert outcomes["unknown"] == {
+            "placement_status": "provisional",
+            "reasons": ["pet_spaces_demand_unknown"],
+        }
+
+
+def test_shared_resource_shortage_marks_every_affected_household_intervention():
+    from haven.allocation_policy import placement_outcomes
+
+    families = [
+        family(str(index), 1, 0) | {"needs": {"mobility": "assisted"}} for index in range(3)
+    ]
+    site = shelter("only", 0, 10)
+    site["capacity"]["accessible_spaces"] = 2
+    assigned = {person["id"]: site for person in families}
+    outcomes = placement_outcomes(families, [site], assigned)
+    assert {outcome["placement_status"] for outcome in outcomes.values()} == {
+        "requires_intervention"
+    }
+    assert all(
+        outcome["reasons"] == ["accessible_spaces_shortage"] for outcome in outcomes.values()
+    )
+
+
+def test_closure_unknown_capacity_and_no_destination_are_never_confirmed():
+    from haven.allocation_policy import placement_outcomes
+
+    family_a = family("a", 1, 0)
+    family_b = family("b", 1, 0)
+    family_c = family("c", 1, 0)
+    closed = shelter("closed", 0, 5)
+    closed["status"] = "closed"
+    unknown = shelter("unknown", 1, 5)
+    unknown["capacity"].pop("total_people")
+    outcomes = placement_outcomes(
+        [family_a, family_b, family_c],
+        [closed, unknown],
+        {"a": closed, "b": unknown, "c": None},
+    )
+    assert outcomes["a"] == {
+        "placement_status": "requires_intervention",
+        "reasons": ["destination_closed_or_invalid", "people_capacity_overflow"],
+    }
+    assert outcomes["b"] == {
+        "placement_status": "provisional",
+        "reasons": ["people_capacity_unknown"],
+    }
+    assert outcomes["c"] == {
+        "placement_status": "requires_intervention",
+        "reasons": ["no_destination"],
+    }
+
+
+def test_stale_unknown_destination_and_naive_overbooking_are_honest():
+    from haven.allocation_policy import placement_outcomes
+    from haven.naive_allocation import allocate_nearest
+
+    families = [family("a", 3, 0), family("b", 3, 1)]
+    small = shelter("small", 0, 4)
+    far = shelter("far", 10, 10)
+    stale = shelter("merged", 0, 10)
+    outcomes = placement_outcomes(families, [small, far], {"a": stale, "b": far})
+    assert outcomes["a"] == {
+        "placement_status": "requires_intervention",
+        "reasons": ["destination_unknown"],
+    }
+    naive = allocate_nearest(families, [small, far])
+    assert all(selected is not None and selected["id"] == "small" for selected in naive.values())
+    evaluated = placement_outcomes(families, [small, far], naive)
+    assert all("people_capacity_overflow" in outcome["reasons"] for outcome in evaluated.values())
+    assert {outcome["placement_status"] for outcome in evaluated.values()} == {
+        "requires_intervention"
+    }
+
+
+def test_stable_retains_prior_destination_ahead_of_travel():
+    person = family("f", 1, 0)
+    near, far = shelter("near", 0, 5), shelter("far", 1, 5)
+    assert choices([person], [near, far], {"f": "far"})[0] == {"f": "near"}
+    assert choices([person], [near, far], {"f": "far"}, stable=True)[0] == {"f": "far"}
+
+
+def test_stable_still_moves_for_required_care_and_capacity():
+    person = family("f", 3, 0)
+    person["needs"]["medical_notes"] = "care"
+    general, medical = shelter("general", 0, 100), shelter("medical", 1, 100)
+    medical["capabilities"]["medical_staff"] = ["nurse"]
+    assert choices([person], [general, medical], {"f": "general"}, stable=True)[0] == {
+        "f": "medical"
+    }
+    crowded, roomy = shelter("crowded", 0, 1), shelter("roomy", 1, 10)
+    assert choices([person], [crowded, roomy], {"f": "crowded"}, stable=True)[0] == {"f": "roomy"}
+
+
+def test_stable_does_not_confirm_impossible_retention():
+    from haven.allocation_policy import placement_outcomes
+
+    person = family("f", 2, 0) | {"needs": {"mobility": "wheelchair"}}
+    old, accessible = shelter("old", 0, 5), shelter("accessible", 1, 5)
+    old["capacity"]["accessible_spaces"] = 0
+    accessible["capacity"]["accessible_spaces"] = 1
+    assert choices([person], [old, accessible], {"f": "old"}, stable=True)[0] == {"f": "accessible"}
+    blocked = shelter("blocked", 0, 5)
+    blocked["capacity"]["accessible_spaces"] = 0
+    assigned = assignment([person], [blocked], {"f": "old"}, stable=True)
+    assert placement_outcomes([person], [blocked], assigned)["f"]["placement_status"] == (
+        "requires_intervention"
+    )
+
+
+def test_timeout_fallback_stays_complete_and_honest_about_shortage():
+    from haven.allocation_policy import placement_outcomes
+
+    families = [
+        family(str(index), 1, 0) | {"needs": {"mobility": "wheelchair"}} for index in range(4)
+    ]
+    site = shelter("only", 0, 10)
+    site["capacity"]["accessible_spaces"] = 2
+    diagnostics = AllocationDiagnostics()
+    assigned = assignment(families, [site], max_solve_seconds=0, diagnostics=diagnostics)
+    assert {selected["id"] for selected in assigned.values()} == {"only"}
+    assert diagnostics.status == "TIME_LIMIT"
+    outcomes = placement_outcomes(families, [site], assigned)
+    assert all(
+        outcome["reasons"] == ["accessible_spaces_shortage"] for outcome in outcomes.values()
+    )

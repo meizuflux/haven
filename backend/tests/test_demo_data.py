@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sqlite3
+from collections import Counter
 from contextlib import closing
 
 from litestar.testing import TestClient
@@ -14,6 +15,9 @@ from haven.demo_data import (
     DEMO_FAMILY_ACCESSIBILITY,
     DEMO_FAMILY_LOCATION,
     DEMO_LOCATIONS,
+    DEMO_SHELTER_OPERATIONS,
+    DEMO_SHELTER_SUPPORT,
+    demo_shelter_snapshots,
     seed_demo_data,
 )
 from haven.demo_households import generate_households
@@ -60,7 +64,37 @@ def test_seeded_golden_gate_scenario(tmp_path, monkeypatch):
         plans = page["plans"]
         assert len(plans) == page["total"] == 1000
         assert all(plan["shelter"] is not None and plan["capacity_reserved"] for plan in plans)
-        assert all(not plan["alerts"] for plan in plans)
+        statuses = Counter(plan["placement_status"] for plan in plans)
+        assert statuses == {"confirmed": 534, "provisional": 241, "requires_intervention": 225}
+        # The seeded fixture is genuinely short of pet spaces for the households
+        # that also need special care. Keep that shortage visible instead of
+        # confirming those plans or increasing the fixture's inventory.
+        intervention = [
+            plan for plan in plans if plan["placement_status"] == "requires_intervention"
+        ]
+        assert all(
+            "pet_spaces_shortage"
+            in next(
+                alert["message"]
+                for alert in plan["alerts"]
+                if alert["code"] == "placement_requires_intervention"
+            )
+            for plan in intervention
+        )
+        assert all(
+            "pickup_pending"
+            in next(
+                alert["message"]
+                for alert in plan["alerts"]
+                if alert["code"] == "placement_provisional"
+            )
+            for plan in plans
+            if plan["placement_status"] == "provisional"
+        )
+        assert {alert["code"] for plan in plans for alert in plan["alerts"]} == {
+            "placement_provisional",
+            "placement_requires_intervention",
+        }
 
 
 def test_reseeding_recreates_the_entire_demo_database(tmp_path, monkeypatch):
@@ -168,6 +202,37 @@ def test_household_generation_is_repeatable_and_varied():
             assert needs["other_special_care"]
         if "infant" in (needs["other_special_care"] or "").lower():
             assert profile["children"] > 0
+        assert needs["mobility"] in {None, "independent", "assisted", "wheelchair"}
+        assert needs["step_free_access"] in {None, True, False}
+        assert needs["equipment_power"] in {None, True, False}
+        assert needs["refrigeration"] in {None, True, False}
+        assert needs["pickup_required"] in {None, True, False}
+        assert isinstance(needs["pet_count"], int) and needs["pet_count"] >= 0
+        assert (needs["pet_count"] > 0) == needs["pets"]
+    assert {p["needs"]["mobility"] for p in profiles} == {
+        None,
+        "independent",
+        "assisted",
+        "wheelchair",
+    }
+    assert {p["needs"]["step_free_access"] for p in profiles} == {None, True, False}
+    assert any(p["needs"]["equipment_power"] is True for p in profiles)
+    assert any(p["needs"]["refrigeration"] is True for p in profiles)
+    assert any(p["needs"]["pickup_required"] is True for p in profiles)
+    assert any(p["needs"]["pickup_required"] is False for p in profiles)
+
+    def declared_supports(profile):
+        needs = profile["needs"]
+        return sum(
+            (
+                needs["mobility"] == "wheelchair" or needs["step_free_access"] is True,
+                needs["equipment_power"] is True,
+                needs["refrigeration"] is True,
+                needs["pet_count"] > 0,
+            )
+        )
+
+    assert any(declared_supports(profile) >= 2 for profile in profiles)
 
 
 def test_household_locations_are_distinct_verified_estates_homes():
@@ -185,6 +250,17 @@ def test_household_locations_are_distinct_verified_estates_homes():
     assert all(south <= h["latitude"] <= north and west <= h["longitude"] <= east for h in homes)
     assert len(data["shelters"]) == 9
     assert all("Naples, FL" in s["address"] for s in data["shelters"])
+
+
+def test_demo_shelter_support_inventory_is_explicit_and_finite():
+    locations = json.loads(DEMO_LOCATIONS.read_text())
+    shelters = {shelter["id"]: shelter for shelter in demo_shelter_snapshots(locations)}
+    assert set(DEMO_SHELTER_SUPPORT) == set(DEMO_SHELTER_OPERATIONS) == set(shelters)
+    for shelter_id, support in DEMO_SHELTER_SUPPORT.items():
+        capacity = shelters[shelter_id]["capacity"]
+        for field, value in support.items():
+            assert capacity[field] == value
+            assert isinstance(value, int) and value >= 0
 
 
 def test_demo_family_is_failed_by_nearest_shelter_but_not_by_haven(tmp_path, monkeypatch):
