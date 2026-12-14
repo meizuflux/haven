@@ -10,32 +10,40 @@ Haven is a disaster response coordination project. It brings together a governme
 
 ## Project structure
 
-- [`app/`](app/) — React Native/Expo household app.
+- [`app/`](app/) — React Native/Expo household app. See the [native app quick start](app/README.md#run-it) for Expo Go, simulators, and the web build.
 - [`backend/`](backend/) — Litestar API with an SQLite database, authentication, family profiles, shelters, alerts, reports, and shelter allocation.
-- [`frontend/`](frontend/) — React/Vite operations dashboard, including preview-only logistics screens.
+- [`frontend/`](frontend/) — React/Vite operations dashboard and landing page.
+- [`scripts/demo-smoke/`](scripts/demo-smoke/) — one-origin local demo server and browser smoke harness.
+
+## Requirements
+
+- **Python 3.14 only.** The backend declares `>=3.14,<3.15`; older minors are not supported (Python 3.13.5 failed importing `apsw.AsyncConnection`).
+- [uv](https://docs.astral.sh/uv/), [just](https://github.com/casey/just), Node.js 22 or newer, and npm.
+- Chromium or Chrome only for the optional browser smoke test.
+
+Every backend check starts with a locked install:
+
+```sh
+cd backend
+UV_PYTHON=3.14 uv sync --locked
+```
+
+The same command is used in `.github/workflows/backend.yml`.
 
 ## Getting started
-
-Prerequisites: Python 3.12 or newer, [uv](https://docs.astral.sh/uv/), [just](https://github.com/casey/just), and Node.js with npm.
 
 Start the API from one terminal:
 
 ```sh
 cd backend
-uv sync
+UV_PYTHON=3.14 uv sync --locked
+just demo-data      # destructive: replaces the demo database, see below
 just dev
 ```
 
 The API runs at http://127.0.0.1:8000. Visit http://127.0.0.1:8000/health to check the database connection or http://127.0.0.1:8000/schema for the API documentation. The Swagger UI requires internet access to load its assets.
 
-Create an operator in another terminal, or load the demo data described below:
-
-```sh
-cd backend
-just create-operator
-```
-
-Start the operations dashboard in a separate terminal:
+Start the operations dashboard in another terminal:
 
 ```sh
 cd frontend
@@ -43,18 +51,66 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:5173 and sign in with the operator account. Vite forwards `/api` requests to the local API by default. Set `HAVEN_API_URL` before starting Vite to change the target.
+Open http://localhost:5173 and sign in with the demo operator (`gov@gov.com`, password `gov`). Vite forwards `/api` requests to the local API by default. Set `HAVEN_API_URL` before starting Vite to change the target.
 
-## Demo data
+For the household app, follow the [native app quick start](app/README.md#run-it). In short:
 
-With the API stopped, recreate the disposable demo database and accounts:
+```sh
+cd app
+npm install
+npm start          # press w for web, or scan the QR code with Expo Go
+```
+
+Sign in with `family@family.com` (password `family`) in live development. The public demo serves the same Expo web export under `/resident/` on the main origin; native builds and Expo Go call the API directly and do not use the browser session cookie.
+
+## Run the complete demo locally
+
+One command builds the landing page and dashboard, builds the resident Expo web export, seeds an isolated disposable database, and serves everything with the API on one local origin until you stop it:
+
+```sh
+node scripts/demo-smoke/run.mjs --serve
+```
+
+It prints the local URL and serves `/`, `/dashboard/`, `/resident/` (including `/app/` redirects), and `/api/`. Press Ctrl-C to stop the server and child processes. The configured databases live only under `.runtime/demo-smoke/db/`, and per-browser copies live in private temporary session storage; the command does not deploy anything or touch a database outside those locations. The browser walkthrough remains available with `node scripts/demo-smoke/run.mjs` after `npm install` in `frontend/` and `app/`.
+
+The demo uses server-side sessions: the first visit creates an opaque HttpOnly cookie and a private copy of the seed. Refresh and same-profile tabs resume that copy; **Reset demo** replaces only that copy. The seeded file is never modified. See [anonymous demo sessions](backend/README.md#anonymous-demo-sessions) for the cookie, header, origin, expiry, and capacity rules.
+
+## Databases and destructive commands
+
+**Stop the API before replacing a database.** SQLite connections are single-process and the demo session registry is process-local.
+
+| Command | What it replaces | Notes |
+| --- | --- | --- |
+| `just demo-data` | Deletes and recreates `DATABASE_PATH` (or `DEMO_DATABASE_PATH` when set). | Discards every record, account, and session in that file. Creates `gov@gov.com`/`gov` and `family@family.com`/`family`. |
+| `just demo-seed` | Deletes and recreates the isolated demo seed (default `demo.sqlite3`, or `DEMO_DATABASE_PATH`). | Leaves the application database alone; this file is the immutable source for demo sessions. |
+| `just schema` | Nothing. Creates missing tables and applies migrations. | Non-destructive. Use for a fresh application database without starting the server. |
+| `node scripts/demo-smoke/run.mjs --serve` | Recreates only `.runtime/demo-smoke/db/demo.sqlite3` and `app.sqlite3`. | Safe isolated local option; also rebuilds both web bundles. |
+
+Set `DEMO_DATABASE_PATH` to a dedicated disposable file so the public demo never reads the application database. Normal authenticated traffic uses `DATABASE_PATH`; the anonymous `/api/demo/...` surface fails closed when the seed is missing, invalid, outdated, or aliases the application database. Never point a destructive recipe at a database you need to keep.
+
+For a separate local API instance without the browser harness:
 
 ```sh
 cd backend
-just demo-data
+DATABASE_PATH=/data/tmp/haven-app.sqlite3 \
+DEMO_DATABASE_PATH=/data/tmp/haven-demo.sqlite3 \
+UV_PYTHON=3.14 uv run --locked litestar --app haven.app:app run
 ```
 
-Every run deletes and rebuilds the configured SQLite database and creates two demo accounts: `gov@gov.com` (password `gov`) for the dashboard and `family@family.com` (password `family`) for the household app. Set `DEMO_DATABASE_PATH` before `just demo-data` to seed a dedicated disposable demo file; the anonymous `/api/demo/...` reads open only that file and fail closed when it is not configured. Restart the API and sign in. The scenario places 1,000 synthetic households at actual houses in Golden Gate Estates, Naples, and nine simulated shelter hubs at public school and community sites. Household profiles and shelter operations are fictional and must not be used for real emergency response. See the [backend README](backend/README.md#demo-data) for details.
+## Production shape: one HTTPS origin
+
+Serve both web builds and the API from a single HTTPS origin. This keeps the demo cookie first-party, lets the dashboard and resident frames share the same session, and avoids wildcard CORS with credentials.
+
+- `/` — landing page and demo shell.
+- `/dashboard/` — operator build; client routes stay under this prefix.
+- `/resident/` — resident Expo web export, with `/app/` (and `/app/*`) redirected to `/resident/` for older links.
+- `/api/`, `/health`, `/schema` — the Litestar process.
+- Send the original `Host` and HTTPS scheme to the API; configure trusted proxy headers only for a proxy you control. A client-supplied `Host` must not be trusted from the open internet.
+- Set a real TLS certificate. The demo cookie is `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` on HTTPS. Mutations require `X-Haven-Demo: 1` and a matching same-origin `Origin`.
+- Mark HTML documents `Cache-Control: no-store` and session-specific API responses `no-store`; the local harness already does this.
+- Run **one API worker**. Sessions and their locks are process-local, and the demo is bounded by `DEMO_SESSION_MAX` (default 32) and `DEMO_SESSION_IDLE_SECONDS` (default 3600).
+- Keep `DEMO_SESSION_DIR` on private temporary storage and keep `DEMO_DATABASE_PATH` outside the web root. Startup removes only that directory's disposable children.
+- Do not expose the application API and the demo API on different hostnames; the browser will not send the cookie or accept the same-origin mutation header.
 
 ## Development and checks
 
@@ -63,11 +119,16 @@ The backend initializes its schema and applies migrations on startup. Its defaul
 ```sh
 # Backend lint, formatting, type checks, and tests
 cd backend
+UV_PYTHON=3.14 uv sync --locked
 just check
 
 # Dashboard production build
 cd ../frontend
 npm run build
+
+# Dashboard and resident checks
+cd ../app
+npm run typecheck && npm test
 ```
 
-See the [backend README](backend/README.md) for API, authentication, and allocation details, and the [dashboard README](frontend/README.md) for frontend information.
+See the [backend README](backend/README.md) for API, authentication, allocation, demo sessions, and settings; the [dashboard README](frontend/README.md) for frontend information; and the [demo smoke guide](docs/demo-smoke.md) for the local one-origin harness.

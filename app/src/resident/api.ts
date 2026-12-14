@@ -15,17 +15,27 @@ export const familySchema = z.object({
   needs: z.object({
     pets: z.boolean(), immediate_medication: z.boolean(), medical_notes: z.string().nullable(),
     accessibility_notes: z.string().nullable(), other_special_care: z.string().nullable(),
+    mobility: z.enum(['independent', 'assisted', 'wheelchair']).nullable().optional(),
+    step_free_access: z.boolean().nullable().optional(), equipment_power: z.boolean().nullable().optional(),
+    refrigeration: z.boolean().nullable().optional(), pickup_required: z.boolean().nullable().optional(), pet_count: z.number().int().nonnegative().nullable().optional(),
   }),
   resources: z.object({ has_car: z.boolean() }), created_at: z.string(), updated_at: z.string(),
 });
 export const shelterSchema = z.object({
   id: z.string(), disaster_id: z.string(), name: z.string(), address: z.string(), location: point,
   status: z.enum(['open', 'closed', 'full']),
-  capacity: z.object({ total_people: z.number(), available_people: z.number() }),
+  capacity: z.object({
+    total_people: z.number(), available_people: z.number(),
+    accessible_spaces: z.number().int().nonnegative().nullable().optional(),
+    powered_spaces: z.number().int().nonnegative().nullable().optional(),
+    refrigerated_spaces: z.number().int().nonnegative().nullable().optional(),
+    pet_spaces: z.number().int().nonnegative().nullable().optional(),
+  }),
   capabilities, updated_at: z.string(),
 });
 export const planSchema = z.object({
   family_id: z.string(), disaster_id: z.string(), status: z.enum(['recommended', 'no_match']),
+  placement_status: z.enum(['confirmed', 'provisional', 'requires_intervention']).nullable().optional(),
   shelter: z.object({ id: z.string(), name: z.string(), address: z.string(), location: point, status: z.enum(['open', 'closed', 'full']), capabilities }).nullable(),
   reason: z.string(), instructions: z.array(z.string()),
   alerts: z.array(z.object({ code: z.string(), severity: z.enum(['warning', 'critical']), message: z.string() })),
@@ -49,6 +59,12 @@ export type ApiShelter = z.infer<typeof shelterSchema>;
 export type ApiPlan = z.infer<typeof planSchema>;
 export type ApiUpdate = z.infer<typeof updateSchema>;
 export type ApiDisaster = z.infer<typeof disasterSchema>;
+export const reportSchema = z.object({
+  id: z.string(), family_id: z.string(), disaster_id: z.string().optional(), type: z.string(), message: z.string(),
+  location: point.nullable().optional(), status: z.enum(['received', 'acknowledged', 'resolved']),
+  client_request_id: z.string().nullable().optional(), created_at: z.string(),
+});
+export type ApiReport = z.infer<typeof reportSchema>;
 
 /** Source label for official updates published through the coordination service. */
 export const AUTHORITY = 'Emergency management';
@@ -73,6 +89,11 @@ export function householdFromFamily(f: ApiFamily, label: string): Household {
     adults: f.adults,
     children: f.children,
     pets: f.needs.pets,
+    mobility: f.needs.mobility ?? null, stepFreeAccess: f.needs.step_free_access ?? null,
+    equipmentPower: f.needs.equipment_power ?? null, refrigeration: f.needs.refrigeration ?? null,
+    pickupRequired: f.needs.pickup_required ?? null, petCount: f.needs.pet_count ?? null,
+    structured: ['mobility', 'step_free_access', 'equipment_power', 'refrigeration', 'pickup_required', 'pet_count']
+      .some((key) => key in f.needs),
     // The backend treats any accessibility note as needing a wheelchair-accessible shelter.
     wheelchairEntrance: !access ? 'no' : access === WHEELCHAIR_UNSURE ? 'unknown' : 'yes',
     poweredEquipment: powerAnswer(care),
@@ -98,24 +119,50 @@ export function familyPatch(h: Household, current: ApiFamily | null) {
   return {
     adults: h.adults,
     children: h.children,
-    needs: { pets: h.pets, accessibility_notes: accessibility, other_special_care: otherText || null },
+    needs: {
+      pets: h.pets, accessibility_notes: accessibility, other_special_care: otherText || null,
+      mobility: h.mobility, step_free_access: h.stepFreeAccess, equipment_power: h.equipmentPower,
+      refrigeration: h.refrigeration, pickup_required: h.pickupRequired, pet_count: h.petCount,
+    },
     resources: { has_car: h.vehicle === 'yes' },
+  };
+}
+
+/** POST body for first-time household setup. Structured needs stay nested with explicit unknowns. */
+export function familyCreateBody(h: Household, disasterId: string, location: { latitude: number; longitude: number }) {
+  const patch = familyPatch(h, null);
+  return {
+    disaster_id: disasterId,
+    adults: patch.adults,
+    children: patch.children,
+    location,
+    needs: { ...patch.needs, immediate_medication: false, medical_notes: null },
+    resources: patch.resources,
   };
 }
 
 export function shelterFromApi(s: ApiShelter): Shelter {
   const cap = (on: boolean, yes: string, no: string) => ({ state: on ? 'confirmed' as const : 'not_available' as const, detail: on ? yes : no });
+  const spaces = (count: number | null | undefined, yes: string, no: string, unknown: string) =>
+    count === null || count === undefined
+      ? { state: 'unknown' as const, detail: unknown }
+      : cap(count > 0, yes, no);
   return {
     id: s.id, name: s.name, address: s.address, lat: s.location.latitude, lng: s.location.longitude,
     status: s.status === 'closed' ? 'closed' : 'open',
     spaces: s.status === 'full' ? 0 : s.capacity.available_people,
     spacesReportedAt: localMinute(s.updated_at),
     capabilities: {
-      wheelchairEntrance: cap(s.capabilities.wheelchair_accessible, 'Listed as wheelchair accessible', 'Not listed as wheelchair accessible'),
-      pets: cap(s.capabilities.pets_allowed, 'Pets allowed', 'Pets not allowed'),
+      wheelchairEntrance: s.capacity.accessible_spaces === null || s.capacity.accessible_spaces === undefined
+        ? cap(s.capabilities.wheelchair_accessible, 'Listed as wheelchair accessible', 'Not listed as wheelchair accessible')
+        : spaces(s.capacity.accessible_spaces, 'Accessible spaces reported', 'No accessible spaces reported', 'Accessible spaces not reported'),
+      pets: s.capacity.pet_spaces === null || s.capacity.pet_spaces === undefined
+        ? cap(s.capabilities.pets_allowed, 'Pets allowed', 'Pets not allowed')
+        : spaces(s.capacity.pet_spaces, 'Pet spaces reported', 'No pet spaces reported', 'Pet spaces not reported'),
       children: cap(s.capabilities.child_friendly, 'Child friendly', 'Not listed as child friendly'),
-      // The service does not report backup power, so it is always unconfirmed.
-      poweredEquipment: { state: 'unknown', detail: 'Backup power is not reported by the service' },
+      // The service does not report backup power, so it is always unconfirmed unless spaces are given.
+      poweredEquipment: spaces(s.capacity.powered_spaces, 'Powered spaces reported', 'No powered spaces reported', 'Backup power is not reported by the service'),
+      refrigeration: spaces(s.capacity.refrigerated_spaces, 'Refrigerated storage reported', 'No refrigerated storage reported', 'Refrigerated storage is not reported by the service'),
     },
   };
 }
@@ -141,11 +188,15 @@ export function recommendationFromPlan(plan: ApiPlan, h: Household, shelters: Sh
     destination = listed ?? assess(h, plan.shelter.status === 'full' ? fromPlan : { ...fromPlan, spaces: null });
   }
   const mismatch = plan.alerts.some((a) => a.severity === 'critical' || a.code === 'shelter_needs_mismatch' || a.code === 'shelter_capacity_overflow');
-  const status: Recommendation['status'] = !destination ? 'none' : mismatch || destination.blockers.length > 0 ? 'unverified' : 'recommended';
+  // Only an explicit "confirmed" placement can support a recommendation. Older plans that do not
+  // report placement_status stay assigned but unverified, never silently confirmed.
+  const confirmed = plan.placement_status === 'confirmed';
+  const status: Recommendation['status'] = !destination ? 'none' : !confirmed || mismatch || destination.blockers.length > 0 ? 'unverified' : 'recommended';
   const rest = all.filter((a) => a.shelter.id !== destination?.shelter.id)
     .sort((a, b) => Number(b.eligible) - Number(a.eligible) || a.unresolved.length - b.unresolved.length || a.shelter.name.localeCompare(b.shelter.name));
   return {
     status,
+    placement: plan.placement_status ?? null,
     destination,
     alternatives: rest.map((a) => ({ assessment: a, whyNot: whyNot(a) })),
     householdUnknowns: householdUnknowns(h),
