@@ -11,7 +11,11 @@ from litestar import Request, Router, get, post
 from litestar.params import Body, FromPath
 
 from haven.activity import record_activity
-from haven.allocation import clear_workflow_state, published_diagnostics_for
+from haven.allocation import (
+    clear_workflow_state,
+    load_allocation_budgets,
+    published_diagnostics_for,
+)
 from haven.api_common import error, require_disaster
 from haven.auth import get_authenticated_user, now, operator_guard, timestamp
 from haven.db import connect
@@ -354,15 +358,6 @@ async def preview_for(connection, disaster_id: str) -> EvacuationPreview:
             (disaster_id,),
         )
     ).fetchall()
-    budgets = dict(
-        await (
-            await connection.execute(
-                "SELECT b.shelter_id, b.allocation_budget FROM shelter_capacity_budgets b "
-                "JOIN shelters s ON s.id = b.shelter_id WHERE s.disaster_id = ?",
-                (disaster_id,),
-            )
-        ).fetchall()
-    )
     assignments = dict(
         await (
             await connection.execute(
@@ -372,13 +367,14 @@ async def preview_for(connection, disaster_id: str) -> EvacuationPreview:
         ).fetchall()
     )
     families = [allocation_family_from_row(row) for row in family_rows]
-    shelters = []
-    for row in shelter_rows:
-        values = row_mapping(row, ALLOCATION_SHELTER_COLUMNS)
-        budget = budgets.get(values["id"])
-        if budget is None:
-            budget = int(json.loads(values["capacity_json"])["available_people"])
-        shelters.append(allocation_shelter_from_row(row, max(0, int(budget))))
+    shelter_values = [row_mapping(row, ALLOCATION_SHELTER_COLUMNS) for row in shelter_rows]
+    budgets = await load_allocation_budgets(
+        connection, (values["id"] for values in shelter_values), persist_missing=False
+    )
+    shelters = [
+        allocation_shelter_from_row(row, budgets[values["id"]])
+        for row, values in zip(shelter_rows, shelter_values, strict=True)
+    ]
     by_id = {shelter["id"]: shelter for shelter in shelters}
     personalized = {f["id"]: by_id.get(assignments.get(f["id"])) for f in families}
     preview = await asyncio.to_thread(build_preview, families, shelters, personalized)

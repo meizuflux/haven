@@ -20,6 +20,7 @@ from haven.allocation import (
     _family_snapshot,
     _snapshot_shelter,
     assignment_fingerprint,
+    load_allocation_budgets,
     persist_assignment,
     planning_active,
     solve_pool,
@@ -90,25 +91,14 @@ async def planning_inputs(connection: apsw.AsyncConnection, disaster_id: str) ->
         )
     ).fetchall()
     families = [allocation_family_from_row(row) for row in family_rows]
-    budgets = dict(
-        cast(
-            list[tuple[str, int]],
-            await (
-                await connection.execute(
-                    "SELECT b.shelter_id, b.allocation_budget FROM shelter_capacity_budgets b "
-                    "JOIN shelters s ON s.id = b.shelter_id WHERE s.disaster_id = ?",
-                    (disaster_id,),
-                )
-            ).fetchall(),
-        )
+    shelter_values = [row_mapping(row, ALLOCATION_SHELTER_COLUMNS) for row in shelter_rows]
+    budgets = await load_allocation_budgets(
+        connection, (values["id"] for values in shelter_values), persist_missing=True
     )
-    shelters = []
-    for row in shelter_rows:
-        values = row_mapping(row, ALLOCATION_SHELTER_COLUMNS)
-        budget = budgets.get(values["id"])
-        if budget is None:
-            budget = int(json.loads(values["capacity_json"])["available_people"])
-        shelters.append(allocation_shelter_from_row(row, max(0, int(budget))))
+    shelters = [
+        allocation_shelter_from_row(row, budgets[values["id"]])
+        for row, values in zip(shelter_rows, shelter_values, strict=True)
+    ]
     prior = dict(cast(list[tuple[str, str | None]], prior_rows))
     snapshot = {
         "families": [{"id": family["id"], **_family_snapshot(family)} for family in families],

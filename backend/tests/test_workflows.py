@@ -329,12 +329,15 @@ def test_planning_edit_after_draft_rejects_publication(workflow_client):
         f"/api/families/{family_id}", headers=auth("operator"), json={"adults": 4}
     )
     assert edited.status_code == 200, edited.text
-    assert state(path)[0] == before[0]
+    after_edit = state(path)
+    assert after_edit[0] == [
+        (family, disaster, shelter, 5) for family, disaster, shelter, _ in before[0]
+    ]
 
     rejected = publish(client, revision)
     assert rejected.status_code == 409
     assert rejected.json()["error"]["code"] == "allocation_draft_stale"
-    assert state(path)[0] == before[0]
+    assert state(path)[0] == after_edit[0]
 
 
 def test_concurrent_publication_allows_exactly_one_winner(workflow_client):
@@ -408,8 +411,14 @@ def test_generate_plan_never_republishes_during_an_operation(workflow_client):
 
     newcomer = create_family(client, "second", longitude=-82.0)
     pending = client.post(f"/api/families/{newcomer}/plan/generate", headers=auth("second"))
-    assert pending.status_code == 500
-    assert pending.json()["error"]["code"] == "plan_unavailable"
+    assert pending.status_code == 200, pending.text
+    assert pending.json()["shelter"] is None
+    assert pending.json()["capacity_reserved"] is False
+    assert pending.json()["placement_status"] == "provisional"
+    assert [alert["code"] for alert in pending.json()["alerts"]] == ["assignment_pending"]
+    assert client.get(f"/api/families/{newcomer}/plan", headers=auth("second")).json() == (
+        pending.json()
+    )
 
     body = draft(client).json()
     assert any(
@@ -660,18 +669,23 @@ def test_startup_reconciliation_leaves_active_assignments_alone(workflow_client)
     published = state(path)
 
     newcomer = create_family(client, "second", longitude=-82.0)
-    assert state(path) == published
+    after_create = state(path)
+    assert after_create[0] == published[0]
+    assert after_create[2] == published[2]
+    assert plan(client, newcomer, owner="second")["placement_status"] == "provisional"
     pending = draft(client).json()
     assert pending["moves"]
     asyncio.run(initialize_database())
-    assert state(path) == published
+    after_reconcile = state(path)
+    assert after_reconcile[0] == published[0]
+    assert after_reconcile[2] == published[2]
     with sqlite3.connect(path) as connection:
         assert connection.execute(
             "SELECT COUNT(*) FROM current_assignments WHERE family_id = ?", (newcomer,)
         ).fetchone() == (0,)
         assert connection.execute(
             "SELECT COUNT(*) FROM plans WHERE family_id = ?", (newcomer,)
-        ).fetchone() == (0,)
+        ).fetchone() == (1,)
         assert connection.execute(
             "SELECT disaster_id FROM families WHERE id = ?", (family_id,)
         ).fetchone() == (DISASTER,)
@@ -684,6 +698,134 @@ def test_startup_reconciliation_leaves_active_assignments_alone(workflow_client)
             "SELECT disaster_id, shelter_id FROM current_assignments WHERE family_id = ?",
             (newcomer,),
         ).fetchone() == (DISASTER, shelter_id)
+
+
+def test_legacy_missing_budget_derives_free_space_plus_reservations(workflow_client):
+    client, path = workflow_client
+    shelter_id = create_shelter(client, "Legacy", -82.0, 10)
+    create_family(client, "first", adults=6, children=0, longitude=-82.0)
+    with sqlite3.connect(path) as connection:
+        capacity = json.loads(
+            connection.execute(
+                "SELECT capacity_json FROM shelters WHERE id = ?", (shelter_id,)
+            ).fetchone()[0]
+        )
+        assert capacity["available_people"] == 4
+        connection.execute(
+            "DELETE FROM shelter_capacity_budgets WHERE shelter_id = ?", (shelter_id,)
+        )
+    initiate(client)
+    before = preview(client)
+    household = next(h for h in before["households"] if h["family_id"])
+    assert household["personalized"]["placement_status"] == "confirmed"
+    with sqlite3.connect(path) as connection:
+        assert (
+            connection.execute(
+                "SELECT COUNT(*) FROM shelter_capacity_budgets WHERE shelter_id = ?",
+                (shelter_id,),
+            ).fetchone()[0]
+            == 0
+        )
+    body = draft(client).json()
+    assert body["unresolved_households"] == 0
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT allocation_budget FROM shelter_capacity_budgets WHERE shelter_id = ?",
+            (shelter_id,),
+        ).fetchone() == (10,)
+
+
+def test_active_family_size_edit_reconciles_ledger_capacity_and_alerts(workflow_client):
+    client, path = workflow_client
+    create_shelter(client, "Central", -82.0, 10)
+    family_id = create_family(client, "first", adults=2, children=1)
+    initiate(client)
+    body = draft(client).json()
+    assert publish(client, body["revision"]).status_code == 200
+    assert "diagnostics" in preview(client)
+
+    increased = client.patch(
+        f"/api/families/{family_id}", headers=auth("operator"), json={"adults": 8}
+    )
+    assert increased.status_code == 200, increased.text
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT people FROM current_assignments WHERE family_id = ?", (family_id,)
+        ).fetchone() == (9,)
+        capacity = json.loads(
+            connection.execute("SELECT capacity_json FROM shelters").fetchone()[0]
+        )
+    assert capacity["available_people"] == 1
+    assert "diagnostics" not in preview(client)
+    confirmed = plan(client, family_id)
+    assert confirmed["placement_status"] == "confirmed"
+    assert confirmed["alerts"] == []
+
+    overflowed = client.patch(
+        f"/api/families/{family_id}", headers=auth("operator"), json={"adults": 10}
+    )
+    assert overflowed.status_code == 200, overflowed.text
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT people FROM current_assignments WHERE family_id = ?", (family_id,)
+        ).fetchone() == (11,)
+        capacity = json.loads(
+            connection.execute("SELECT capacity_json FROM shelters").fetchone()[0]
+        )
+    assert capacity["available_people"] == 0
+    assert "diagnostics" not in preview(client)
+    overflow_plan = plan(client, family_id)
+    assert overflow_plan["placement_status"] == "requires_intervention"
+    plan_overflow = next(
+        alert
+        for alert in overflow_plan["alerts"]
+        if alert["code"] == "shelter_capacity_overflow"
+    )
+    assert plan_overflow["assigned_people"] == 11
+    assert plan_overflow["people_over_capacity"] == 1
+    feed = client.get(f"{BASE}/alerts", headers=auth("operator")).json()["alerts"]
+    capacity_alerts = [
+        alert for alert in feed if alert["code"] == "shelter_capacity_overflow"
+    ]
+    assert len(capacity_alerts) == 1
+    assert capacity_alerts[0]["details"]["assigned_people"] == 11
+    assert capacity_alerts[0]["details"]["people_over_capacity"] == 1
+    assert "diagnostics" not in preview(client)
+
+
+def test_new_family_during_active_gets_pending_plan_without_reserving(workflow_client):
+    client, path = workflow_client
+    create_shelter(client, "Central", -82.0, 10)
+    first = create_family(client, "first")
+    initiate(client)
+    published = state(path)
+    newcomer = create_family(client, "second", longitude=-82.0)
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM current_assignments WHERE family_id = ?", (newcomer,)
+        ).fetchone() == (0,)
+    after_create = state(path)
+    assert after_create[0] == published[0]
+    assert after_create[2] == published[2]
+    response = client.get(f"/api/families/{newcomer}/plan", headers=auth("second"))
+    assert response.status_code == 200, response.text
+    pending = response.json()
+    assert pending["status"] == "no_match"
+    assert pending["placement_status"] == "provisional"
+    assert pending["shelter"] is None
+    assert pending["capacity_reserved"] is False
+    assert [alert["code"] for alert in pending["alerts"]] == ["assignment_pending"]
+    generated = client.post(f"/api/families/{newcomer}/plan/generate", headers=auth("second"))
+    assert generated.status_code == 200, generated.text
+    assert generated.json() == pending
+    assert plan(client, first)["placement_status"] == "confirmed"
+    body = draft(client).json()
+    assert any(
+        move["family_id"] == newcomer and move["to_shelter_id"] is not None
+        for move in body["moves"]
+    )
+    assert publish(client, body["revision"]).status_code == 200
+    assert plan(client, newcomer, owner="second")["placement_status"] == "confirmed"
 
 
 def test_publish_validation_and_operator_only(workflow_client):

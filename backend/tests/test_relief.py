@@ -241,6 +241,164 @@ def test_shelter_support_capacity_round_trip_and_legacy_records(relief_client):
         if row["id"] == "shelter_legacy"
     )
     assert legacy["capacity"] == {"total_people": 20, "available_people": 20}
+    assert legacy["capabilities"] == {
+        "pets_allowed": False,
+        "child_friendly": False,
+        "wheelchair_accessible": False,
+        "medical_staff": [],
+        "special_care_notes": None,
+    }
+    assert legacy["resources"] == {
+        "food": "unknown",
+        "water": "unknown",
+        "medication": "unknown",
+        "clothes": "unknown",
+    }
+
+
+def test_created_shelter_persists_requested_budget_during_active_operation(relief_client):
+    client, headers = relief_client
+    assert (
+        client.post(
+            "/api/disasters/active/hurricane/initiate", headers=headers["operator"]
+        ).status_code
+        == 200
+    )
+    response = client.post(
+        "/api/shelters",
+        headers=headers["operator"],
+        json=shelter_data(capacity={"total_people": 100, "available_people": 30}),
+    )
+    assert response.status_code == 201, response.text
+    shelter = response.json()
+    assert shelter["capacity"]["available_people"] == 30
+    with sqlite3.connect(database_path()) as connection:
+        assert connection.execute(
+            "SELECT allocation_budget FROM shelter_capacity_budgets WHERE shelter_id = ?",
+            (shelter["id"],),
+        ).fetchone() == (30,)
+
+
+def test_active_total_only_patch_never_persists_available_above_total(relief_client):
+    client, headers = relief_client
+    shelter = client.post(
+        "/api/shelters",
+        headers=headers["operator"],
+        json=shelter_data(capacity={"total_people": 100, "available_people": 30}),
+    ).json()
+    assert (
+        client.post(
+            "/api/disasters/active/hurricane/initiate", headers=headers["operator"]
+        ).status_code
+        == 200
+    )
+    response = client.patch(
+        f"/api/shelters/{shelter['id']}",
+        headers=headers["operator"],
+        json={"capacity": {"total_people": 10}},
+    )
+    assert response.status_code == 200, response.text
+    capacity = response.json()["capacity"]
+    assert capacity["total_people"] == 10
+    assert capacity["available_people"] == 10
+    with sqlite3.connect(database_path()) as connection:
+        stored = json.loads(
+            connection.execute(
+                "SELECT capacity_json FROM shelters WHERE id = ?", (shelter["id"],)
+            ).fetchone()[0]
+        )
+        budget = connection.execute(
+            "SELECT allocation_budget FROM shelter_capacity_budgets WHERE shelter_id = ?",
+            (shelter["id"],),
+        ).fetchone()[0]
+    assert stored["available_people"] <= stored["total_people"]
+    assert budget == 30
+
+
+def test_active_total_and_available_patch_recomputes_budget_even_when_available_unchanged(
+    relief_client,
+):
+    client, headers = relief_client
+    shelter = client.post(
+        "/api/shelters",
+        headers=headers["operator"],
+        json=shelter_data(capacity={"total_people": 20, "available_people": 10}),
+    ).json()
+    family = client.post(
+        "/api/families",
+        headers=headers["family"],
+        json={
+            "disaster_id": "active",
+            "adults": 2,
+            "children": 1,
+            "location": {"latitude": 27.95, "longitude": -82.45},
+        },
+    )
+    assert family.status_code == 201, family.text
+    # The inactive recompute reserved 3 people: 7 free from a budget of 10.
+    with sqlite3.connect(database_path()) as connection:
+        connection.execute(
+            "UPDATE shelter_capacity_budgets SET allocation_budget = 99 WHERE shelter_id = ?",
+            (shelter["id"],),
+        )
+    assert (
+        client.post(
+            "/api/disasters/active/hurricane/initiate", headers=headers["operator"]
+        ).status_code
+        == 200
+    )
+    response = client.patch(
+        f"/api/shelters/{shelter['id']}",
+        headers=headers["operator"],
+        json={"capacity": {"total_people": 25, "available_people": 7}},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["capacity"]["total_people"] == 25
+    assert response.json()["capacity"]["available_people"] == 7
+    with sqlite3.connect(database_path()) as connection:
+        assert connection.execute(
+            "SELECT allocation_budget FROM shelter_capacity_budgets WHERE shelter_id = ?",
+            (shelter["id"],),
+        ).fetchone() == (10,)
+
+
+def test_moving_shelter_does_not_double_count_released_reservations(relief_client):
+    client, headers = relief_client
+    shelter = client.post(
+        "/api/shelters",
+        headers=headers["operator"],
+        json=shelter_data(capacity={"total_people": 10, "available_people": 10}),
+    ).json()
+    family = client.post(
+        "/api/families",
+        headers=headers["family"],
+        json={
+            "disaster_id": "active",
+            "adults": 2,
+            "children": 1,
+            "location": {"latitude": 27.95, "longitude": -82.45},
+        },
+    )
+    assert family.status_code == 201, family.text
+    with sqlite3.connect(database_path()) as connection:
+        assert connection.execute(
+            "SELECT allocation_budget FROM shelter_capacity_budgets WHERE shelter_id = ?",
+            (shelter["id"],),
+        ).fetchone() == (10,)
+    # Moving releases the three-person reservation; it must not be added to
+    # the requested available capacity for the new disaster.
+    response = client.patch(
+        f"/api/shelters/{shelter['id']}",
+        headers=headers["operator"],
+        json={"disaster_id": "other", "capacity": {"available_people": 10}},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["capacity"]["available_people"] == 10
+    with sqlite3.connect(database_path()) as connection:
+        assert connection.execute(
+            "SELECT allocation_budget FROM shelter_capacity_budgets WHERE shelter_id = ?",
+            (shelter["id"],),
+        ).fetchone() == (10,)
 
 
 def test_official_updates(relief_client):

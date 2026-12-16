@@ -26,6 +26,7 @@ from haven.allocation_policy import (
     compatibility_mismatches,
     household_size,
     placement_outcomes,
+    resource_demands,
 )
 from haven.auth import now, timestamp
 from haven.openapi import Plan
@@ -58,6 +59,57 @@ async def planning_active(connection: apsw.AsyncConnection, disaster_id: str) ->
         )
     ).fetchone()
     return row is not None
+
+
+async def load_allocation_budgets(
+    connection: apsw.AsyncConnection,
+    shelter_ids: Iterable[str],
+    *,
+    persist_missing: bool = True,
+) -> dict[str, int]:
+    """Resolve each shelter's total allocation budget.
+
+    Legacy databases may lack a budget row while ``capacity_json.available_people``
+    already reflects active reservations. The missing budget is therefore the
+    current free space plus the reservations recorded in the ledger, never just
+    the post-reservation free value. Read-only callers such as the evacuation
+    preview pass ``persist_missing=False`` so they remain write-free.
+    """
+    ids = sorted(set(shelter_ids))
+    if not ids:
+        return {}
+    marks = ",".join("?" for _ in ids)
+    rows = await (
+        await connection.execute(
+            "SELECT s.id, s.capacity_json, b.allocation_budget, "
+            "COALESCE((SELECT SUM(a.people) FROM current_assignments a "
+            "WHERE a.shelter_id = s.id), 0) "
+            "FROM shelters s LEFT JOIN shelter_capacity_budgets b ON b.shelter_id = s.id "
+            f"WHERE s.id IN ({marks})",
+            ids,
+        )
+    ).fetchall()
+    budgets: dict[str, int] = {}
+    missing: list[tuple[str, int]] = []
+    for shelter_id, capacity_json, budget, reserved in rows:
+        if budget is not None:
+            budgets[shelter_id] = max(0, int(budget))
+            continue
+        capacity = json.loads(capacity_json) if capacity_json else {}
+        available = capacity.get("available_people")
+        if available is None:
+            available = capacity.get("total_people", 0)
+        derived = max(0, int(available or 0) + int(reserved or 0))
+        budgets[shelter_id] = derived
+        missing.append((shelter_id, derived))
+    if persist_missing:
+        for shelter_id, budget in missing:
+            await connection.execute(
+                "INSERT INTO shelter_capacity_budgets (shelter_id, allocation_budget) "
+                "VALUES (?, ?) ON CONFLICT(shelter_id) DO NOTHING",
+                (shelter_id, budget),
+            )
+    return budgets
 
 
 async def _ensure_column(
@@ -178,13 +230,17 @@ async def set_shelter_allocation_budget(
     connection: apsw.AsyncConnection,
     shelter_id: str,
     requested_available: int,
+    *,
+    exclude_disaster_id: str | None = None,
 ) -> int:
     """Set free capacity from an operator PATCH without evicting reservations.
 
     The API's ``available_people`` value is the currently unreserved amount.
     Thus PATCHing that value back unchanged reconstructs the same budget by
-    adding the active reservations. The budget may exceed physical capacity
-    when existing reservations or forced placements already do so.
+    adding the active reservations. Reservations that the same edit releases
+    (for example moving a shelter to another disaster) are excluded so they are
+    never counted twice. The budget may exceed physical capacity when existing
+    reservations or forced placements already do so.
     """
     row = await (
         await connection.execute(
@@ -194,12 +250,12 @@ async def set_shelter_allocation_budget(
     ).fetchone()
     if row is None:
         return 0
-    reserved_row = await (
-        await connection.execute(
-            "SELECT COALESCE(SUM(people), 0) FROM current_assignments WHERE shelter_id = ?",
-            (shelter_id,),
-        )
-    ).fetchone()
+    reserved_sql = "SELECT COALESCE(SUM(people), 0) FROM current_assignments WHERE shelter_id = ?"
+    reserved_params: list[Any] = [shelter_id]
+    if exclude_disaster_id is not None:
+        reserved_sql += " AND disaster_id != ?"
+        reserved_params.append(exclude_disaster_id)
+    reserved_row = await (await connection.execute(reserved_sql, reserved_params)).fetchone()
     if reserved_row is None:
         raise RuntimeError("The shelter reservation aggregate returned no row.")
     # Existing reservations may already exceed physical capacity. Keep their
@@ -338,7 +394,8 @@ def _plan(
             )
         if family["needs"].get("immediate_medication") or family["needs"].get("medical_notes"):
             instructions.append("Bring your medication and any required medical supplies.")
-        if family["needs"].get("pets"):
+        pet_spaces = resource_demands(family)["pet_spaces"]
+        if pet_spaces is None or pet_spaces > 0:
             instructions.append("Bring supplies for your pets.")
         if not family["resources"].get("has_car"):
             instructions.append("Check official transportation assistance before traveling.")
@@ -382,10 +439,11 @@ def _assignment_alerts(
             }
         ]
 
-    used = selected["allocation_budget"] - remaining_by_shelter[selected["id"]]
+    effective_budget = selected["allocation_budget"] if selected["status"] == "open" else 0
+    used = effective_budget - remaining_by_shelter[selected["id"]]
     total = int(selected["capacity"]["total_people"])
     physical_overflow = max(0, used - total)
-    budget_overflow = max(0, used - selected["allocation_budget"])
+    budget_overflow = max(0, used - effective_budget)
     alerts = []
     if budget_overflow or physical_overflow or selected["status"] == "full":
         if physical_overflow:
@@ -493,7 +551,10 @@ async def persist_assignment(
     await connection.execute(
         "DELETE FROM current_assignments WHERE disaster_id = ?", (disaster_id,)
     )
-    remaining_by_shelter = {shelter["id"]: shelter["allocation_budget"] for shelter in shelters}
+    remaining_by_shelter = {
+        shelter["id"]: shelter["allocation_budget"] if shelter["status"] == "open" else 0
+        for shelter in shelters
+    }
     for family in families:
         selected = assigned[family["id"]]
         people = household_size(family) if selected else 0
@@ -506,11 +567,15 @@ async def persist_assignment(
         )
 
     # Keep the existing public capacity field meaningful: free, unreserved
-    # places. The baseline stays in shelter_capacity_budgets.
+    # places. Non-open shelters offer no effective capacity and cannot expose
+    # positive free space. The baseline stays in shelter_capacity_budgets.
     for shelter in shelters:
-        free = remaining_by_shelter[shelter["id"]]
         capacity = dict(shelter["capacity"])
-        capacity["available_people"] = max(0, min(int(capacity["total_people"]), free))
+        if shelter["status"] == "open":
+            free = remaining_by_shelter[shelter["id"]]
+            capacity["available_people"] = max(0, min(int(capacity["total_people"]), free))
+        else:
+            capacity["available_people"] = 0
         await connection.execute(
             "UPDATE shelters SET capacity_json = ? WHERE id = ?",
             (json.dumps(capacity, sort_keys=True), shelter["id"]),
@@ -555,6 +620,139 @@ async def persist_assignment(
         )
         result[family["id"]] = public_plan(candidate)
     return result
+
+
+def _pending_plan(family: dict[str, Any], *, updated_at: str) -> dict[str, Any]:
+    """Safe placeholder plan for a household added during an active operation.
+
+    It reserves nothing and promises no destination until an operator reviews
+    and publishes an allocation draft.
+    """
+    return {
+        "family_id": family["id"],
+        "disaster_id": family["disaster_id"],
+        "status": "no_match",
+        "placement_status": "provisional",
+        "shelter": None,
+        "reason": (
+            "Your household was added during an active evacuation. An operator must "
+            "review and publish your shelter assignment before you travel."
+        ),
+        "instructions": [
+            "Wait for an operator to publish your shelter assignment before traveling.",
+            "Check official local emergency updates.",
+            "Contact emergency management if you need immediate assistance.",
+        ],
+        "alerts": [
+            {
+                "code": "assignment_pending",
+                "severity": "warning",
+                "message": (
+                    "Your shelter assignment is pending operator review. "
+                    "Do not assume space at any shelter yet."
+                ),
+            }
+        ],
+        "capacity_reserved": False,
+        "_allocation_fingerprint": _fingerprint(family, None),
+        "updated_at": updated_at,
+    }
+
+
+async def persist_pending_plan(connection: apsw.AsyncConnection, family_id: str) -> Plan:
+    """Persist a provisional pending plan without touching the active ledger."""
+    row = await (
+        await connection.execute(
+            f"SELECT {projection(ALLOCATION_FAMILY_COLUMNS)} FROM families WHERE id = ?",
+            (family_id,),
+        )
+    ).fetchone()
+    if row is None:
+        raise RuntimeError("Cannot persist a pending plan for a missing family.")
+    family = allocation_family_from_row(row)
+    now_text = timestamp(now())
+    previous_row = await (
+        await connection.execute(
+            "SELECT version, plan_json FROM plans WHERE family_id = ? "
+            "ORDER BY version DESC LIMIT 1",
+            (family_id,),
+        )
+    ).fetchone()
+    previous = (int(previous_row[0]), _loads(previous_row[1])) if previous_row else None
+    candidate = _pending_plan(family, updated_at=now_text)
+    if previous and _same_plan(candidate, previous[1]):
+        return public_plan(previous[1])
+    version = previous[0] + 1 if previous else 1
+    candidate["version"] = version
+    await connection.execute(
+        "INSERT INTO plans (id, family_id, version, plan_json, updated_at) VALUES (?, ?, ?, ?, ?)",
+        (
+            "plan_" + uuid4().hex,
+            family_id,
+            version,
+            json.dumps(candidate, sort_keys=True),
+            now_text,
+        ),
+    )
+    return public_plan(candidate)
+
+
+async def refresh_active_assignment(
+    connection: apsw.AsyncConnection,
+    disaster_id: str,
+    *,
+    changed_at: str | None = None,
+) -> dict[str, Plan]:
+    """Repersist the published active ledger after a household-only edit.
+
+    Destinations are preserved exactly, but household sizes, derived free
+    capacity, placement outcomes, plans and alerts are reconciled together.
+    """
+    family_rows = await (
+        await connection.execute(
+            f"SELECT {projection(ALLOCATION_FAMILY_COLUMNS)} FROM families "
+            "WHERE disaster_id = ? ORDER BY created_at, id",
+            (disaster_id,),
+        )
+    ).fetchall()
+    shelter_rows = await (
+        await connection.execute(
+            f"SELECT {projection(ALLOCATION_SHELTER_COLUMNS)} FROM shelters "
+            "WHERE disaster_id = ? ORDER BY id",
+            (disaster_id,),
+        )
+    ).fetchall()
+    families = [allocation_family_from_row(row) for row in family_rows]
+    shelter_values = [row_mapping(row, ALLOCATION_SHELTER_COLUMNS) for row in shelter_rows]
+    budgets = await load_allocation_budgets(
+        connection, (values["id"] for values in shelter_values), persist_missing=True
+    )
+    shelters = [
+        allocation_shelter_from_row(row, budgets[values["id"]])
+        for row, values in zip(shelter_rows, shelter_values, strict=True)
+    ]
+    by_id = {shelter["id"]: shelter for shelter in shelters}
+    assignment_rows = await (
+        await connection.execute(
+            "SELECT family_id, shelter_id FROM current_assignments WHERE disaster_id = ?",
+            (disaster_id,),
+        )
+    ).fetchall()
+    current = dict(cast(list[tuple[str, str | None]], assignment_rows))
+    # Households added during an active operation have no ledger row until an
+    # operator publishes a draft; leave their pending plans untouched.
+    ledger_families = [family for family in families if family["id"] in current]
+    assigned = {family["id"]: by_id.get(current.get(family["id"])) for family in ledger_families}
+    outcomes = placement_outcomes(ledger_families, shelters, assigned)
+    return await persist_assignment(
+        connection,
+        disaster_id,
+        ledger_families,
+        shelters,
+        assigned,
+        outcomes,
+        changed_at=changed_at or timestamp(now()),
+    )
 
 
 async def recompute_disasters(
@@ -612,24 +810,14 @@ async def recompute_disasters(
             ids,
         )
     ).fetchall()
+    shelter_values = [row_mapping(row, ALLOCATION_SHELTER_COLUMNS) for row in shelter_rows]
+    budgets = await load_allocation_budgets(
+        connection, (values["id"] for values in shelter_values), persist_missing=True
+    )
     shelters_by_disaster: dict[str, list[dict[str, Any]]] = {disaster_id: [] for disaster_id in ids}
-    for row in shelter_rows:
-        values = row_mapping(row, ALLOCATION_SHELTER_COLUMNS)
-        raw_capacity = _loads(values["capacity_json"])
-        budget_row = await (
-            await connection.execute(
-                "SELECT allocation_budget FROM shelter_capacity_budgets WHERE shelter_id = ?",
-                (values["id"],),
-            )
-        ).fetchone()
-        budget = int(budget_row[0]) if budget_row else int(raw_capacity["available_people"])
-        budget = max(0, budget)
-        await connection.execute(
-            "INSERT INTO shelter_capacity_budgets (shelter_id, allocation_budget) VALUES (?, ?) "
-            "ON CONFLICT(shelter_id) DO UPDATE SET allocation_budget = excluded.allocation_budget",
-            (values["id"], budget),
-        )
-        shelters_by_disaster[values["disaster_id"]].append(allocation_shelter_from_row(row, budget))
+    for row, values in zip(shelter_rows, shelter_values, strict=True):
+        shelter = allocation_shelter_from_row(row, budgets[values["id"]])
+        shelters_by_disaster[values["disaster_id"]].append(shelter)
 
     solved: list[tuple[str, dict[str, dict[str, Any] | None], dict[str, dict[str, Any]]]] = []
     for disaster_id in ids:

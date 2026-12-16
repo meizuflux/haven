@@ -499,7 +499,7 @@ def test_profile_change_reoptimizes_and_shelter_close_releases_capacity(
                 "SELECT id, capacity_json FROM shelters WHERE id IN ('near', 'far')"
             )
         }
-    assert capacities_after_close == {"near": 7, "far": 10}
+    assert capacities_after_close == {"near": 7, "far": 0}
     with sqlite3.connect(database) as connection:
         assert (
             connection.execute(
@@ -524,7 +524,7 @@ def test_profile_change_reoptimizes_and_shelter_close_releases_capacity(
                     0
                 ]
             )["available_people"]
-            == 10
+            == 0
         )
         assert (
             connection.execute(

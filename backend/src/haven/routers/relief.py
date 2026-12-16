@@ -10,7 +10,12 @@ from litestar import Request, Router, get, patch, post
 from litestar.params import FromPath, FromQuery, JSONBody
 
 from haven.activity import record_activity
-from haven.allocation import planning_active, recompute_after_edit, set_shelter_allocation_budget
+from haven.allocation import (
+    load_allocation_budgets,
+    planning_active,
+    recompute_after_edit,
+    set_shelter_allocation_budget,
+)
 from haven.api_common import error, family_id_for_user, require_disaster
 from haven.auth import (
     AuthenticatedUser,
@@ -276,6 +281,11 @@ async def create_shelter(data: JSONBody[ShelterCreate], request: Request) -> She
                     shelter["updated_at"],
                 ),
             )
+            await connection.execute(
+                "INSERT INTO shelter_capacity_budgets (shelter_id, allocation_budget) VALUES (?, ?) "
+                "ON CONFLICT(shelter_id) DO UPDATE SET allocation_budget = excluded.allocation_budget",
+                (shelter["id"], int(shelter["capacity"]["available_people"])),
+            )
             await recompute_after_edit(connection, (data.disaster_id,))
             await record_activity(
                 connection,
@@ -348,13 +358,18 @@ async def update_shelter(
             has_requested_total = (
                 has_capacity_patch and capacity_patch.total_people is not msgspec.UNSET
             )
-            lowering_total_only = (
+            if (
                 has_requested_total
                 and not has_requested_available
                 and shelter["capacity"]["available_people"] > shelter["capacity"]["total_people"]
-            )
+            ):
+                # A total-only reduction clamps derived free space instead of
+                # persisting an impossible available_people > total_people.
+                shelter_data["capacity"]["available_people"] = shelter_data["capacity"][
+                    "total_people"
+                ]
             await require_disaster(connection, shelter["disaster_id"])
-            validate_shelter(shelter, allow_derived_capacity_overflow=lowering_total_only)
+            validate_shelter(shelter)
             current = {key: shelter_data[key] for key in original}
             if current != original:
                 old_disaster_id = original["disaster_id"]
@@ -368,6 +383,10 @@ async def update_shelter(
                         "A shelter cannot move between disasters while either operation is "
                         "active. End the evacuation before moving it.",
                     )
+                if has_capacity_patch:
+                    # Resolve a legacy missing budget from the pre-edit free
+                    # space and reservations before rewriting capacity.
+                    await load_allocation_budgets(connection, (shelter_id,), persist_missing=True)
                 shelter["updated_at"] = timestamp(now())
                 await connection.execute(
                     "UPDATE shelters SET disaster_id = ?, name = ?, address = ?, latitude = ?, longitude = ?, "
@@ -386,11 +405,17 @@ async def update_shelter(
                         shelter_id,
                     ),
                 )
-                if (
-                    has_requested_available
-                    and requested_available != original["capacity"]["available_people"]
-                ):
-                    await set_shelter_allocation_budget(connection, shelter_id, requested_available)
+                if has_requested_available and shelter["status"] == "open":
+                    await set_shelter_allocation_budget(
+                        connection,
+                        shelter_id,
+                        requested_available,
+                        exclude_disaster_id=(
+                            old_disaster_id
+                            if shelter["disaster_id"] != old_disaster_id
+                            else None
+                        ),
+                    )
                 await recompute_after_edit(
                     connection, sorted({old_disaster_id, shelter["disaster_id"]})
                 )

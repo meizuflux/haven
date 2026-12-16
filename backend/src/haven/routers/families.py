@@ -9,7 +9,12 @@ import msgspec
 from litestar import Request, Router, get, patch, post
 from litestar.params import FromPath, FromQuery, JSONBody, QueryParameter
 
-from haven.allocation import planning_active, recompute_after_edit
+from haven.allocation import (
+    persist_pending_plan,
+    planning_active,
+    recompute_after_edit,
+    refresh_active_assignment,
+)
 from haven.api_common import error, require_disaster, require_family
 from haven.auth import (
     authenticated_guard,
@@ -189,7 +194,12 @@ async def create_family(data: JSONBody[FamilyCreate], request: Request) -> Famil
                 )
             except apsw.ConstraintError:
                 error(409, "family_exists", "This account already has a family profile.")
+            active = await planning_active(connection, data.disaster_id)
             await recompute_after_edit(connection, (data.disaster_id,))
+            if active:
+                # An active operation's published ledger is operator-controlled;
+                # give the new household a safe pending plan without reserving.
+                await persist_pending_plan(connection, family_id)
             family = await require_family(connection, family_id, user)
             await connection.execute("COMMIT")
         except BaseException:
@@ -272,6 +282,15 @@ async def patch_family(
                         family_id,
                     ),
                 )
+                size_changed = (family["adults"], family["children"]) != (
+                    original["adults"],
+                    original["children"],
+                )
+                if size_changed and await planning_active(connection, family["disaster_id"]):
+                    # Keep the active reservation ledger, free capacity and
+                    # alerts consistent with the edited household size without
+                    # silently changing any published destination.
+                    await refresh_active_assignment(connection, family["disaster_id"])
                 await recompute_after_edit(
                     connection, sorted({old_disaster_id, family["disaster_id"]})
                 )

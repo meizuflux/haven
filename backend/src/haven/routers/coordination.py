@@ -13,7 +13,12 @@ from litestar.params import FromPath, JSONBody, QueryParameter
 from litestar.response import Response
 
 from haven.activity import record_activity
-from haven.allocation import planning_active, public_plan, recompute_disasters
+from haven.allocation import (
+    persist_pending_plan,
+    planning_active,
+    public_plan,
+    recompute_disasters,
+)
 from haven.api_common import error, require_disaster, require_family
 from haven.auth import (
     authenticate_digest,
@@ -102,7 +107,8 @@ async def generate_plan(family_id: FromPath[str], request: Request) -> Plan:
             # During an active operation the published ledger is the contract.
             # Generating a family plan must never silently republish a
             # reallocation; operators review and publish an explicit draft.
-            if not await planning_active(connection, family["disaster_id"]):
+            active = await planning_active(connection, family["disaster_id"])
+            if not active:
                 await recompute_disasters(connection, (family["disaster_id"],))
             row = await (
                 await connection.execute(
@@ -110,13 +116,16 @@ async def generate_plan(family_id: FromPath[str], request: Request) -> Plan:
                     (family_id,),
                 )
             ).fetchone()
-            if row is None:
+            if row is None and active:
+                plan = await persist_pending_plan(connection, family_id)
+            elif row is None:
                 error(
                     500,
                     "plan_unavailable",
                     "The allocation service did not persist a plan for this family.",
                 )
-            plan = public_plan(json.loads(row[0]))
+            else:
+                plan = public_plan(json.loads(row[0]))
             await connection.execute("COMMIT")
         except BaseException:
             await connection.execute("ROLLBACK")

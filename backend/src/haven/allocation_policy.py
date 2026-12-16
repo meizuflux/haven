@@ -112,22 +112,36 @@ def compatible(family: dict[str, Any], shelter: dict[str, Any]) -> bool:
     return shelter["status"] == "open" and not compatibility_mismatches(family, shelter)
 
 
+def _pet_spaces_demand(needs: dict[str, Any]) -> int | None:
+    """Canonical pet demand: ``pets`` or a positive ``pet_count`` requests space.
+
+    Contradictory legacy input such as ``pets=True`` with ``pet_count=0`` still
+    represents a pet request, but its count is unknown rather than silently zero.
+    """
+    pets_requested = needs.get("pets") is True
+    raw_count = needs.get("pet_count")
+    count: int | None = None
+    if isinstance(raw_count, int) and not isinstance(raw_count, bool):
+        count = max(0, raw_count)
+    elif isinstance(raw_count, float) and raw_count.is_integer():
+        count = max(0, int(raw_count))
+    if count is not None and count > 0:
+        return count
+    if pets_requested:
+        return None
+    return 0
+
+
 def resource_demands(family: dict[str, Any]) -> dict[str, int | None]:
     """Units of each quantified resource the household declares needing.
 
     Needs come from explicit structured fields only; prose notes, availability
-    labels and missing values are never parsed into quantities. ``pet_count``
-    absent while pets are requested means at least one pet but an unknown count,
-    reported as ``None`` so callers cannot silently confirm it.
+    labels and missing values are never parsed into quantities. ``pets`` or a
+    positive ``pet_count`` requests pet space; an absent or contradictory count
+    means at least one pet but an unknown count, reported as ``None`` so callers
+    cannot silently confirm it.
     """
     needs = family["needs"]
-    pet_count = needs.get("pet_count")
-    if pet_count is not None:
-        pet_spaces: int | None = max(0, int(pet_count))
-    elif needs.get("pets"):
-        pet_spaces = None
-    else:
-        pet_spaces = 0
     return {
         "accessible_spaces": int(
             needs.get("mobility") in {"assisted", "wheelchair"}
@@ -135,7 +149,7 @@ def resource_demands(family: dict[str, Any]) -> dict[str, int | None]:
         ),
         "powered_spaces": int(needs.get("equipment_power") is True),
         "refrigerated_spaces": int(needs.get("refrigeration") is True),
-        "pet_spaces": pet_spaces,
+        "pet_spaces": _pet_spaces_demand(needs),
     }
 
 
@@ -144,7 +158,9 @@ def compatibility_mismatches(family: dict[str, Any], shelter: dict[str, Any]) ->
     needs = family["needs"]
     capabilities = shelter["capabilities"]
     mismatches = []
-    if needs.get("pets") and not capabilities.get("pets_allowed"):
+    demands = resource_demands(family)
+    pet_spaces = demands["pet_spaces"]
+    if (pet_spaces is None or pet_spaces > 0) and not capabilities.get("pets_allowed"):
         mismatches.append("pets")
     if family["children"] > 0 and not capabilities.get("child_friendly"):
         mismatches.append("child_friendly")
@@ -166,7 +182,7 @@ def compatibility_mismatches(family: dict[str, Any], shelter: dict[str, Any]) ->
     # A quantified zero is a known unsupported requirement. Missing counts stay
     # unknown and are assessed by placement_outcomes, never inferred.
     capacity = shelter.get("capacity") or {}
-    for resource, quantity in resource_demands(family).items():
+    for resource, quantity in demands.items():
         if (quantity is None or quantity > 0) and capacity.get(resource) == 0:
             mismatches.append(resource)
     return mismatches

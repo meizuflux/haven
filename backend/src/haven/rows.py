@@ -85,6 +85,51 @@ def row_mapping(row: Sequence[Any], columns: Sequence[str]) -> dict[str, Any]:
     return dict(zip(columns, row, strict=True))
 
 
+_RESOURCE_AVAILABILITY = {"available", "limited", "unavailable", "unknown"}
+_RESOURCE_DEFAULTS = {
+    "food": "unknown",
+    "water": "unknown",
+    "medication": "unknown",
+    "clothes": "unknown",
+}
+
+
+def _normalize_capabilities(raw_json: str) -> dict[str, Any]:
+    """Fill schema defaults for legacy capability documents missing newer fields."""
+    try:
+        parsed = json.loads(raw_json)
+    except (TypeError, ValueError):
+        parsed = {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+    capabilities: dict[str, Any] = {}
+    for key in ("pets_allowed", "child_friendly", "wheelchair_accessible"):
+        value = parsed.get(key)
+        capabilities[key] = value if isinstance(value, bool) else False
+    staff = parsed.get("medical_staff")
+    capabilities["medical_staff"] = (
+        [item for item in staff if isinstance(item, str)] if isinstance(staff, list) else []
+    )
+    notes = parsed.get("special_care_notes")
+    capabilities["special_care_notes"] = notes if isinstance(notes, str) else None
+    return capabilities
+
+
+def _normalize_resources(raw_json: str) -> dict[str, Any]:
+    """Fill schema defaults for legacy availability labels."""
+    try:
+        parsed = json.loads(raw_json)
+    except (TypeError, ValueError):
+        parsed = {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+    resources: dict[str, Any] = {}
+    for key, default in _RESOURCE_DEFAULTS.items():
+        value = parsed.get(key)
+        resources[key] = value if value in _RESOURCE_AVAILABILITY else default
+    return resources
+
+
 def family_from_row(row: Sequence[Any]) -> Family:
     values = row_mapping(row, FAMILY_COLUMNS)
     return {
@@ -110,8 +155,8 @@ def shelter_from_row(row: Sequence[Any]) -> Shelter:
         "location": {"latitude": values["latitude"], "longitude": values["longitude"]},
         "status": values["status"],
         "capacity": json.loads(values["capacity_json"]),
-        "capabilities": json.loads(values["capabilities_json"]),
-        "resources": json.loads(values["resources_json"]),
+        "capabilities": _normalize_capabilities(values["capabilities_json"]),
+        "resources": _normalize_resources(values["resources_json"]),
         "updated_at": values["updated_at"],
     }
 
@@ -166,7 +211,7 @@ def allocation_shelter_from_row(row: Sequence[Any], allocation_budget: int) -> d
         "location": {"latitude": values["latitude"], "longitude": values["longitude"]},
         "status": values["status"],
         "capacity": json.loads(values["capacity_json"]),
-        "capabilities": json.loads(values["capabilities_json"]),
-        "resources": json.loads(values["resources_json"]),
+        "capabilities": _normalize_capabilities(values["capabilities_json"]),
+        "resources": _normalize_resources(values["resources_json"]),
         "allocation_budget": allocation_budget,
     }

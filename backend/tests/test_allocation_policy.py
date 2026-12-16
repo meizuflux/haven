@@ -383,6 +383,53 @@ def test_unknown_pet_count_is_never_invented_or_confirmed():
     assert resource_deficits([person], [site], {"f": site})["pet_spaces"] == 0
 
 
+def test_contradictory_pet_fields_use_canonical_demand_and_never_confirm():
+    from haven.allocation_policy import (
+        compatibility_mismatches,
+        placement_outcomes,
+        resource_demands,
+    )
+
+    pet_count_only = family("count", 1, 0) | {"needs": {"pets": False, "pet_count": 2}}
+    pets_without_spaces = family("flag", 1, 0) | {"needs": {"pets": True, "pet_count": 0}}
+    assert resource_demands(pet_count_only)["pet_spaces"] == 2
+    assert resource_demands(pets_without_spaces)["pet_spaces"] is None
+
+    no_pets = shelter("no-pets", 0, 5)
+    no_pets["capacity"]["pet_spaces"] = 5
+    assert "pets" in compatibility_mismatches(pet_count_only, no_pets)
+    outcomes = placement_outcomes([pet_count_only], [no_pets], {"count": no_pets})
+    assert outcomes["count"]["placement_status"] == "requires_intervention"
+    assert "unsupported:pets" in outcomes["count"]["reasons"]
+
+    no_spaces = shelter("no-spaces", 0, 5)
+    no_spaces["capabilities"]["pets_allowed"] = True
+    no_spaces["capacity"]["pet_spaces"] = 0
+    assert "pet_spaces" in compatibility_mismatches(pets_without_spaces, no_spaces)
+    outcomes = placement_outcomes(
+        [pets_without_spaces], [no_spaces], {"flag": no_spaces}
+    )
+    assert outcomes["flag"]["placement_status"] == "requires_intervention"
+    assert "pet_spaces_shortage" in outcomes["flag"]["reasons"]
+
+    unknown_spaces = shelter("unknown-spaces", 0, 5)
+    unknown_spaces["capabilities"]["pets_allowed"] = True
+    unknown_spaces["capacity"]["pet_spaces"] = 2
+    outcomes = placement_outcomes(
+        [pets_without_spaces], [unknown_spaces], {"flag": unknown_spaces}
+    )
+    assert outcomes["flag"] == {
+        "placement_status": "provisional",
+        "reasons": ["pet_spaces_demand_unknown"],
+    }
+
+    supported = shelter("supported", 0, 5)
+    supported["capabilities"]["pets_allowed"] = True
+    supported["capacity"]["pet_spaces"] = 2
+    outcomes = placement_outcomes([pet_count_only], [supported], {"count": supported})
+    assert outcomes["count"] == {"placement_status": "confirmed", "reasons": []}
+
+
 def test_explicit_pickup_request_stays_pending_without_transport_confirmation():
     from haven.allocation_policy import placement_outcomes
 
