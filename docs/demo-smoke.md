@@ -22,27 +22,44 @@ node scripts/demo-smoke/run.mjs --no-build
 
 The launcher is intended to work from a clean checkout:
 
-- It runs `npm ci --no-audit --no-fund` only in an app whose `node_modules/.bin` is missing.
+- It runs `npm ci --no-audit --no-fund` only in an app (`frontend/` or `app/`) whose
+  `node_modules/.bin` is missing, so no separate `npm install` step is needed.
 - It runs `UV_PYTHON=3.14 uv sync --locked` in the backend worktree, so each checkout gets its own
   environment.
 - It limits the Expo export to two Metro workers by default; override with
   `HAVEN_EXPO_MAX_WORKERS`.
-- `--serve` uses the same build, database, and origin setup as the smoke test, prints the local URL,
-  and stops the origin server, backend process group, and any partially started child on Ctrl-C,
-  SIGTERM, or SIGHUP.
+- Both the walkthrough and `--serve` start by clearing the previous report, access log, artifacts,
+  and both isolated SQLite files under the runtime directory. `--serve` then uses the same build,
+  database, and origin setup as the smoke test, prints the local URL, and stops the origin server,
+  backend process group, and any partially started child on Ctrl-C, SIGTERM, or SIGHUP.
 
-Prerequisites: Node.js 22 or newer, `just`, `uv`, and a Chromium/Chrome binary. The harness looks in
-the Playwright browser cache, then common install locations; set `CHROME_PATH` to override.
+Prerequisites: Node.js 22 or newer with npm, `just`, and `uv`; Chromium or Chrome is required for
+the browser walkthrough and layout tests. The harness checks `CHROME_PATH`, Playwright's browser
+cache (`PLAYWRIGHT_BROWSERS_PATH`, macOS, Linux, and Windows locations), then common system install
+locations; set `CHROME_PATH` to override.
 
-The command exits nonzero on the first failed check and writes a report even when it fails during
-setup, build, seeding, backend startup, baseline reads, or browser checks. A run starts by deleting
-the previous report and writing a `status: "running"` report, so a crashed or early-failed run can
-never leave an old pass looking current.
+The walkthrough exits nonzero on the first failed check and writes a report even when it fails
+during setup, build, seeding, backend startup, baseline reads, or browser checks. It starts by
+deleting the previous report, artifacts, access log, and isolated databases, then writes a
+`status: "running"` report, so a crashed or early-failed run can never leave an old pass looking
+current. `--serve` clears the same stale runtime files and databases before building.
 
-Run the harness lifecycle and proxy regression tests (no build, database, or browser needed):
+Run the harness lifecycle, proxy, and session-isolation regression tests (no build, database, or
+browser needed):
 
 ```sh
-node --test scripts/demo-smoke/run.test.mjs
+bun run test:harness
+bun run test:session-isolation
+
+# Equivalent with Node.js 22 without Bun:
+node --test scripts/demo-smoke/run.test.mjs scripts/demo-smoke/session-isolation.test.mjs
+```
+
+Run the layout-audit unit tests (they launch headless Chrome and are skipped with a message when no
+Chrome executable is found):
+
+```sh
+bun run test:layout
 ```
 
 ## Failure handling
@@ -53,12 +70,16 @@ node --test scripts/demo-smoke/run.test.mjs
 - The backend must answer `/health` within 60 seconds. Override the wait for local experiments with
   `HAVEN_SMOKE_HEALTH_TIMEOUT_MS`. A process that exits before the health check fails immediately
   instead of waiting for the full timeout.
-- The backend runs in its own process group. On a health timeout, spawn failure, early exit, or any
-  later failure, teardown sends `SIGTERM`, then `SIGKILL` after five seconds, to the whole group so
-  uv and uvicorn cannot be left holding the port.
+- The backend runs in its own process group (on Windows teardown uses `taskkill /T /F`). On a health
+  timeout, spawn failure, early exit, or any later failure, teardown sends `SIGTERM`, then `SIGKILL`
+  after five seconds, to the whole group so uv and uvicorn cannot be left holding the port. Backend
+  stdout/stderr is capped to the latest 64 KiB for failure diagnostics, and an automatically chosen
+  port is retried if the child reports an address-in-use bind conflict before becoming healthy.
 - Teardown closes both browsers, the origin server, and the backend even when setup was only
   partially complete. Each teardown step is best effort; cleanup errors are logged and never mask
-  the original failure.
+  the original failure. In the walkthrough, SIGINT/SIGTERM/SIGHUP abort startup, stop the browser,
+  origin server, and backend, and write an interrupted failure report when the run has not reached
+  its report stage; `--serve` stops its server/backend and aborts a half-started backend.
 - Tests can isolate a deliberately failing harness run with `HAVEN_SMOKE_RUNTIME=/tmp/...`; the
   normal runtime stays `.runtime/demo-smoke/`.
 
@@ -104,7 +125,8 @@ variable unset keeps `expo start --web` at the root for local development.
 
 The harness asserts:
 
-1. The landing page exposes the operator and resident links, and **Try Haven** opens the demo shell.
+1. The landing page exposes the **Try Haven** link to `/demo/operator` (and does not link directly
+   to `/demo/resident`), and **Try Haven** opens the demo shell.
 2. The operator dashboard mounts at `/dashboard/` with no sign-in gate and shows **Issue evacuation
    order**.
 3. **Compare plans** reaches the live nearest-vs-personalized totals for the session.

@@ -142,25 +142,48 @@ function assertRaceFamily(family, baseline, patched, stage) {
   }
 }
 
-function sessionCookie(response, stage) {
+function sessionCookie(response, stage, { secure = false } = {}) {
   const setCookies = response.headers.getSetCookie()
   for (const header of setCookies) {
-    const [pair, ...attributes] = header.split(';')
+    const [pair, ...rawAttributes] = header.split(';')
     const separator = pair.indexOf('=')
     if (separator <= 0 || pair.slice(0, separator).trim() !== COOKIE_NAME) continue
     const value = pair.slice(separator + 1).trim()
     if (!value || /[\s;,]/.test(value)) fail(stage, 'session cookie was empty or malformed')
-    const httpOnly = attributes.some((attribute) => attribute.trim().toLowerCase() === 'httponly')
-    if (!httpOnly) fail(stage, 'session cookie was not HttpOnly')
+    const attributes = new Map()
+    for (const raw of rawAttributes) {
+      const attribute = raw.trim()
+      if (!attribute) continue
+      const equals = attribute.indexOf('=')
+      const name = (equals === -1 ? attribute : attribute.slice(0, equals)).trim().toLowerCase()
+      const attributeValue = equals === -1 ? '' : attribute.slice(equals + 1).trim()
+      attributes.set(name, attributeValue)
+    }
+    if (!attributes.has('httponly')) fail(stage, 'session cookie was not HttpOnly')
+    if (attributes.get('path') !== '/') fail(stage, 'session cookie did not set Path=/')
+    if (attributes.get('samesite')?.toLowerCase() !== 'lax') {
+      fail(stage, 'session cookie did not set SameSite=Lax')
+    }
+    const maxAge = attributes.get('max-age')
+    if (!maxAge || !/^[1-9][0-9]*$/.test(maxAge)) {
+      fail(stage, 'session cookie did not set a positive integer Max-Age')
+    }
+    const seconds = Number(maxAge)
+    if (!Number.isSafeInteger(seconds) || seconds > 24 * 60 * 60) {
+      fail(stage, 'session cookie Max-Age was outside the supported bounded range')
+    }
+    const hasSecure = attributes.has('secure')
+    if (secure && !hasSecure) fail(stage, 'session cookie was not Secure on HTTPS')
+    if (!secure && hasSecure) fail(stage, 'session cookie was Secure on a non-HTTPS origin')
     return value
   }
   fail(stage, `response did not set a ${COOKIE_NAME} cookie`)
 }
 
-function optionalSessionCookie(response, stage) {
+function optionalSessionCookie(response, stage, options = {}) {
   const setCookies = response.headers.getSetCookie()
   if (setCookies.length === 0) return undefined
-  return sessionCookie(response, stage)
+  return sessionCookie(response, stage, options)
 }
 
 // Built-in fetch has no cookie jar, but Node can route through environment proxies. Refuse that
@@ -205,7 +228,7 @@ async function getFamily(context, stage, path, cookie) {
 async function createSession(context, stage) {
   const response = await request(context, stage, 'POST', SESSION)
   expectStatus(response, [204], stage)
-  return sessionCookie(response, stage)
+  return sessionCookie(response, stage, { secure: context.origin.startsWith('https://') })
 }
 
 async function patchFamily(context, stage, path, cookie, marker) {
@@ -222,7 +245,7 @@ async function patchFamily(context, stage, path, cookie, marker) {
 async function resetSession(context, stage, cookie) {
   const response = await request(context, stage, 'POST', RESET, { cookie })
   expectStatus(response, [204], stage)
-  return optionalSessionCookie(response, stage) ?? cookie
+  return optionalSessionCookie(response, stage, { secure: context.origin.startsWith('https://') }) ?? cookie
 }
 
 async function requireHeaderlessResetRejected(context, stage, cookie) {

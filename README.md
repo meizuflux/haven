@@ -6,6 +6,8 @@
 
 <p align="center">Disaster response coordination for government operations teams.</p>
 
+<p align="center"><a href="https://github.com/meizuflux/haven/actions/workflows/backend.yml"><img src="https://github.com/meizuflux/haven/actions/workflows/backend.yml/badge.svg" alt="CI" /></a></p>
+
 Haven is a disaster response coordination project. It brings together a government operations dashboard and an API for managing family profiles, shelters, allocation plans, alerts, official updates, and reports.
 
 ## Project structure
@@ -19,7 +21,8 @@ Haven is a disaster response coordination project. It brings together a governme
 
 - **Python 3.14 only.** The backend declares `>=3.14,<3.15`; older minors are not supported (Python 3.13.5 failed importing `apsw.AsyncConnection`).
 - [uv](https://docs.astral.sh/uv/), [just](https://github.com/casey/just), Node.js 22 or newer, and npm.
-- Chromium or Chrome only for the optional browser smoke test.
+  CI and the demo harness target Node.js 22; Bun is optional for running the harness regression tests.
+- Chromium or Chrome only for the optional browser smoke and layout tests. Set `CHROME_PATH` to override the detected browser.
 
 Every backend check starts with a locked install:
 
@@ -28,7 +31,8 @@ cd backend
 UV_PYTHON=3.14 uv sync --locked
 ```
 
-The same command is used in `.github/workflows/backend.yml`.
+The CI workflow in `.github/workflows/backend.yml` runs the backend checks on Python 3.14, the
+dashboard and resident app checks on Node.js 22, and the demo harness tests with Bun.
 
 ## Getting started
 
@@ -61,7 +65,7 @@ npm install
 npm start          # press w for web, or scan the QR code with Expo Go
 ```
 
-Sign in with `family@family.com` (password `family`) in live development. The public demo serves the same Expo web export under `/resident/` on the main origin; native builds and Expo Go call the API directly and do not use the browser session cookie.
+Sign in with `family@family.com` (password `family`) in live development. `just demo-data` seeds that account with a household (`demo_family_resident`: 2 adults, 1 child, a pet, insulin, a wheelchair-accessible entrance need, no car) placed where the nearest shelter lacks medical staff, so nearest-shelter routing fails it and Haven's plan finds a compatible shelter. Register a new account to exercise profile creation independently. The public demo serves the same Expo web export under `/resident/` on the main origin; native builds and Expo Go call the API directly and do not use the browser session cookie.
 
 ## Run the complete demo locally
 
@@ -71,7 +75,7 @@ One command builds the landing page and dashboard, builds the resident Expo web 
 node scripts/demo-smoke/run.mjs --serve
 ```
 
-It prints the local URL and serves `/`, `/dashboard/`, `/resident/` (including `/app/` redirects), and `/api/`. Press Ctrl-C to stop the server and child processes. The configured databases live only under `.runtime/demo-smoke/db/`, and per-browser copies live in private temporary session storage; the command does not deploy anything or touch a database outside those locations. The browser walkthrough remains available with `node scripts/demo-smoke/run.mjs` after `npm install` in `frontend/` and `app/`.
+It prints the local URL and serves `/`, `/dashboard/`, `/resident/` (including `/app/` redirects), and `/api/`. Press Ctrl-C to stop the server and child processes. The launcher runs `npm ci --no-audit --no-fund` in `frontend/` or `app/` only when that app's `node_modules/.bin` is missing, runs `UV_PYTHON=3.14 uv sync --locked` in `backend/`, and limits Expo to two workers by default (`HAVEN_EXPO_MAX_WORKERS`). It first clears `.runtime/demo-smoke/report.json`, `access.jsonl`, `artifacts/`, and both isolated SQLite files. The configured databases live only under `.runtime/demo-smoke/db/`, and per-browser copies live in private temporary session storage; the command does not deploy anything or touch a database outside those locations. The browser walkthrough is `node scripts/demo-smoke/run.mjs`; it uses the same automatic locked install and rebuilds the isolated runtime, so no separate `npm install` step is needed.
 
 The demo uses server-side sessions: the first visit creates an opaque HttpOnly cookie and a private copy of the seed. Refresh and same-profile tabs resume that copy; **Reset demo** replaces only that copy. The seeded file is never modified. See [anonymous demo sessions](backend/README.md#anonymous-demo-sessions) for the cookie, header, origin, expiry, and capacity rules.
 
@@ -81,8 +85,8 @@ The demo uses server-side sessions: the first visit creates an opaque HttpOnly c
 
 | Command | What it replaces | Notes |
 | --- | --- | --- |
-| `just demo-data` | Deletes and recreates `DATABASE_PATH` (or `DEMO_DATABASE_PATH` when set). | Discards every record, account, and session in that file. Creates `gov@gov.com`/`gov` and `family@family.com`/`family`. |
-| `just demo-seed` | Deletes and recreates the isolated demo seed (default `demo.sqlite3`, or `DEMO_DATABASE_PATH`). | Leaves the application database alone; this file is the immutable source for demo sessions. |
+| `just demo-data` | Deletes and recreates `DATABASE_PATH` (or `DEMO_DATABASE_PATH` when set). | Discards every record, account, and session in that file. Refuses an existing non-empty file without the `demo_seed` marker unless `HAVEN_DEMO_DATA_FORCE=1`. Creates `gov@gov.com`/`gov`, `family@family.com`/`family`, and the demo household (`demo_family_resident`). |
+| `just demo-seed` | Deletes and recreates the isolated demo seed (default `demo.sqlite3`, or `DEMO_DATABASE_PATH`). | Leaves the application database alone; this file is the immutable source for demo sessions. Same overwrite guard and `HAVEN_DEMO_DATA_FORCE=1` override. |
 | `just schema` | Nothing. Creates missing tables and applies migrations. | Non-destructive. Use for a fresh application database without starting the server. |
 | `node scripts/demo-smoke/run.mjs --serve` | Recreates only `.runtime/demo-smoke/db/demo.sqlite3` and `app.sqlite3`. | Safe isolated local option; also rebuilds both web bundles. |
 
@@ -109,7 +113,7 @@ Serve both web builds and the API from a single HTTPS origin. This keeps the dem
 - Set a real TLS certificate. The demo cookie is `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` on HTTPS. Mutations require `X-Haven-Demo: 1` and a matching same-origin `Origin`.
 - Mark HTML documents `Cache-Control: no-store` and session-specific API responses `no-store`; the local harness already does this.
 - Run **one API worker**. Sessions and their locks are process-local, and the demo is bounded by `DEMO_SESSION_MAX` (default 32) and `DEMO_SESSION_IDLE_SECONDS` (default 3600).
-- Keep `DEMO_SESSION_DIR` on private temporary storage and keep `DEMO_DATABASE_PATH` outside the web root. Startup removes only that directory's disposable children.
+- Keep `DEMO_SESSION_DIR` on private temporary storage and keep `DEMO_DATABASE_PATH` outside the web root. Each process writes only inside its own private `instance-<pid>-<token>` directory; startup removes only its own previous snapshots and, in a bounded pass, instance trees proven stale, leaving live servers and unrelated entries untouched.
 - Do not expose the application API and the demo API on different hostnames; the browser will not send the cookie or accept the same-origin mutation header.
 
 ## Development and checks
@@ -122,13 +126,23 @@ cd backend
 UV_PYTHON=3.14 uv sync --locked
 just check
 
-# Dashboard production build
+# Dashboard typecheck, unit tests, production build, and demo build
 cd ../frontend
+npm run typecheck
+npm test
 npm run build
+VITE_DEMO_MODE=1 npm run build
 
-# Dashboard and resident checks
+# Resident app typecheck, unit tests, and Expo web export
 cd ../app
-npm run typecheck && npm test
+npm run typecheck
+npm test
+npm run build:web
+
+# Harness regression tests from the repository root (use bun test or Node 22's node --test directly)
+bun run test:harness
+bun run test:session-isolation
+bun run test:layout        # launches headless Chrome; skipped when no Chrome is found
 ```
 
 See the [backend README](backend/README.md) for API, authentication, allocation, demo sessions, and settings; the [dashboard README](frontend/README.md) for frontend information; and the [demo smoke guide](docs/demo-smoke.md) for the local one-origin harness.

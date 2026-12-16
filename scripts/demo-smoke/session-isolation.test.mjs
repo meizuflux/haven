@@ -203,7 +203,9 @@ async function startDemoFixture(options = {}) {
       state.cookies.push(cookie)
       state.sessions.set(cookie, { name, marker: null })
       return sendEmpty(response, 204, {
-        'Set-Cookie': `${COOKIE_NAME}=${cookie}; Path=/; HttpOnly; SameSite=Lax`,
+        'Set-Cookie': options.cookieHeader
+          ? options.cookieHeader.replace('{cookie}', cookie)
+          : `${COOKIE_NAME}=${cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600`,
       })
     }
 
@@ -342,8 +344,15 @@ test('real fetch passes isolated overlapping sessions against the loopback fixtu
   process.env.HTTP_PROXY = proxy.origin
   process.env.HTTPS_PROXY = proxy.origin
   process.env.ALL_PROXY = proxy.origin
-  delete process.env.NO_PROXY
-  delete process.env.no_proxy
+  if (typeof Bun === 'undefined') {
+    delete process.env.NO_PROXY
+    delete process.env.no_proxy
+  } else {
+    // Bun's built-in fetch honors HTTP_PROXY by default, unlike the Node 22 runtime the script
+    // targets; keep loopback exempt there so this test still exercises the isolated sessions.
+    process.env.NO_PROXY = '127.0.0.1,::1'
+    process.env.no_proxy = process.env.NO_PROXY
+  }
 
   const logs = []
   let result
@@ -405,6 +414,23 @@ test('a headerless reset that succeeds is rejected', async (t) => {
   assert.match(diagnostic, /status 204/)
   assert.equal(fixture.state.headerlessResets, 1)
   assert.equal(fixture.state.resets, 1)
+})
+
+test('session cookie attributes are enforced', async (t) => {
+  const cases = [
+    ['missingsamesite', `${COOKIE_NAME}={cookie}; Path=/; HttpOnly; Max-Age=3600`, /SameSite=Lax/],
+    ['missingmaxage', `${COOKIE_NAME}={cookie}; Path=/; HttpOnly; SameSite=Lax`, /Max-Age/],
+    ['badpath', `${COOKIE_NAME}={cookie}; Path=/other; HttpOnly; SameSite=Lax; Max-Age=3600`, /Path=\//],
+    ['secureonhttp', `${COOKIE_NAME}={cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600; Secure`, /Secure on a non-HTTPS/],
+    ['nothttponly', `${COOKIE_NAME}={cookie}; Path=/; SameSite=Lax; Max-Age=3600`, /HttpOnly/],
+  ]
+  for (const [name, cookieHeader, pattern] of cases) {
+    const fixture = await startDemoFixture({ cookieHeader })
+    t.after(() => fixture.close())
+    const failure = await rejected(runSessionIsolation(fixture.origin, { timeoutMs: 2_000 }))
+    assert.ok(failure instanceof IsolationError, name)
+    assert.match(describeFailure(failure), pattern, name)
+  }
 })
 
 test('a racing reset read that returns 500 is rejected', async (t) => {
@@ -541,7 +567,8 @@ test('CLI requires exactly one origin and does not echo bad arguments', async ()
       await main(['--origin', 'http://127.0.0.1:8000', '--origin', 'http://127.0.0.1:8001'], io),
     ]
   } finally {
-    process.exitCode = previous
+    // Bun keeps a previously assigned nonzero exitCode when it is restored to undefined.
+    process.exitCode = previous ?? 0
   }
 
   assert.deepEqual(codes, [1, 1, 1, 1])

@@ -4,7 +4,7 @@
 // Run with: node --test scripts/demo-smoke/layout.test.mjs
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
-import { launchBrowser } from './cdp.mjs'
+import { findChrome, launchBrowser } from './cdp.mjs'
 import { auditLayout, loopbackOrigin, pngSize, waitForSettled } from './layout.mjs'
 
 const GOOD_FRAME = `<style>html,body{margin:0;font:14px/1.4 sans-serif}div{padding:12px}h2{font-size:20px;margin:0 0 8px}button{padding:8px 12px;font:inherit}</style>
@@ -89,8 +89,15 @@ const HIDDEN_SCROLL_HTML = `<!doctype html><html><body>
 </body></html>`
 
 let page = null
+let chromeSkip = false
+try {
+  findChrome()
+} catch {
+  chromeSkip = 'Chrome executable not found; set CHROME_PATH to run browser layout tests'
+}
 
 before(async () => {
+  if (chromeSkip) return
   page = await launchBrowser()
   await page.session.send('Emulation.setDeviceMetricsOverride', {
     width: 800,
@@ -148,7 +155,7 @@ test('reads screenshot dimensions from the PNG header', () => {
   assert.throws(() => pngSize(Buffer.from('not a png')), /not a PNG/)
 })
 
-test('a well-formed shell and same-origin srcdoc frame report no geometry issues', async () => {
+test('a well-formed shell and same-origin srcdoc frame report no geometry issues', { skip: chromeSkip }, async () => {
   await loadHtml(GOOD_HTML)
   await waitForFrame('Good frame', 'Frame heading')
   const audit = await auditLayout(page)
@@ -164,7 +171,7 @@ test('a well-formed shell and same-origin srcdoc frame report no geometry issues
   assert.ok(frame.stats.controls >= 1)
 })
 
-test('broken layouts report document overflow, clipping and control overlap; hidden frames stay out', async () => {
+test('broken layouts report document overflow, clipping and control overlap; hidden frames stay out', { skip: chromeSkip }, async () => {
   await loadHtml(BROKEN_HTML)
   await waitForFrame('Broken frame', 'A frame heading')
   const audit = await auditLayout(page)
@@ -187,7 +194,7 @@ test('broken layouts report document overflow, clipping and control overlap; hid
   )
 })
 
-test('a scrollport inside an overflow:hidden panel is not clipped or overlapping its neighbour', async () => {
+test('a scrollport inside an overflow:hidden panel is not clipped or overlapping its neighbour', { skip: chromeSkip }, async () => {
   await loadHtml(HIDDEN_SCROLL_HTML)
   await waitForFrame('Hidden scroll frame', 'Scrollable copy')
   const audit = await auditLayout(page)

@@ -433,7 +433,25 @@ const SETTLE_SNAPSHOT = `(() => {
 
 export async function waitForSettled(page) {
   try {
-    await page.waitFor('document.fonts ? document.fonts.status === "loaded" : true', { label: 'fonts', timeoutMs: 10_000 })
+    await page.waitFor(`(() => {
+      const docs = [document];
+      for (let index = 0; index < docs.length && index < 6; index += 1) {
+        const doc = docs[index];
+        if (!doc) continue;
+        for (const frame of doc.querySelectorAll('iframe')) {
+          const style = getComputedStyle(frame);
+          const rect = frame.getBoundingClientRect();
+          if (style.display !== 'none' && style.visibility === 'visible' && rect.width > 0 && rect.height > 0) {
+            try {
+              if (frame.contentDocument) docs.push(frame.contentDocument);
+            } catch {
+              /* cross-origin */
+            }
+          }
+        }
+      }
+      return docs.every((doc) => !doc.fonts || doc.fonts.status === 'loaded');
+    })()`, { label: 'fonts in all frames', timeoutMs: 10_000 })
   } catch {
     /* fonts are best effort; content waits still gate the checks */
   }

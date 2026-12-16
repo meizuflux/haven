@@ -46,7 +46,7 @@ cd frontend
 VITE_DEMO_MODE=1 npm run dev
 ```
 
-In demo mode, reads and writes go through a per-browser server session. The first request creates a temporary SQLite copy of the isolated `demo.sqlite3` fixture and sets an opaque HttpOnly cookie; the operator frame uses `/api/demo/operator/...` and the resident frame uses `/api/demo/resident/...`. Plan-affecting edits are disabled so precomputed assignments stay consistent. Refresh and same-profile tabs resume that copy, and **Reset demo** replaces only that copy through `/api/demo/session/reset`; the seeded file and other browser profiles stay untouched. Browser storage keeps local UI preferences only, not the scenario.
+In demo mode, reads and writes go through a per-browser server session. The first request creates a temporary SQLite copy of the isolated `demo.sqlite3` fixture and sets an opaque HttpOnly cookie; the operator frame uses `/api/demo/operator/...` and the resident frame uses `/api/demo/resident/...`. Household, shelter, broadcast, report, and plan-affecting edits are real writes to that browser's disposable copy; while the scenario is at peace those edits recompute assignments there just like live mode, and once an evacuation order is active the published ledger stays fixed until an operator reviews and publishes a new allocation draft. The seeded file and other browser profiles stay untouched. Refresh and same-profile tabs resume that copy, and **Reset demo** replaces only that copy through `/api/demo/session/reset`. Browser storage keeps local UI preferences only, not the scenario.
 
 The landing page lives at `/` with one **Try Haven** action that opens the operator shell at `/demo/operator`; switch to **Resident view** in the shell for `/demo/resident`. The dashboard is mounted at `/dashboard/*` and the resident web build at `/resident/*`.
 
@@ -56,10 +56,13 @@ To run the complete demo (landing, dashboard, resident export, and isolated seed
 node scripts/demo-smoke/run.mjs --serve
 ```
 
-It rebuilds both web bundles, prints the local URL, and stops the origin server and backend on Ctrl-C. The browser walkthrough runs with `node scripts/demo-smoke/run.mjs`.
+It installs missing npm dependencies from the lockfile, rebuilds both web bundles, prints the local
+URL, and stops the origin server and backend on Ctrl-C. The browser walkthrough runs with
+`node scripts/demo-smoke/run.mjs`. The separate `expo start --web` resident dev port is a different
+origin, so it cannot share the shell's cookie/session; see `docs/demo-shell.md`.
 
-Run `npm run typecheck` to type-check, `npm test` for the browser-store tests,
-or `npm run build` to type-check and build the dashboard (`VITE_DEMO_MODE=1 npm run build` for the demo build).
+Run `npm run typecheck` to type-check, `npm test` for the dashboard unit tests,
+or `npm run build` to type-check and build the dashboard (`VITE_DEMO_MODE=1 npm run build` for the demo build). Node.js 22 or newer is required for CI and the full demo harness; the package itself declares `>=20`.
 
 ## API types
 

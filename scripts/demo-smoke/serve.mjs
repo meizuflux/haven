@@ -34,19 +34,74 @@ function inside(root, relative) {
 
 function fileAt(root, relative) {
   const path = inside(root, relative)
-  if (!path || !existsSync(path)) return null
-  const stat = statSync(path)
-  return stat.isFile() ? { path, size: stat.size } : null
+  if (!path) return null
+  try {
+    const stat = statSync(path)
+    return stat.isFile() ? { path, size: stat.size } : null
+  } catch {
+    return null
+  }
+}
+
+function sendError(res, status, message = 'Not found') {
+  if (res.headersSent) {
+    res.destroy()
+    return
+  }
+  const body = `${message}\n`
+  res.writeHead(status, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+  })
+  res.end(body)
 }
 
 function sendFile(res, file, status = 200) {
+  if (!file) {
+    sendError(res, 404)
+    return
+  }
   const ext = extname(file.path).toLowerCase()
-  res.writeHead(status, {
+  const headers = {
     'Content-Type': MIME[ext] || 'application/octet-stream',
     'Content-Length': file.size,
     'Cache-Control': ext === '.html' ? 'no-store' : ext === '.json' ? 'no-cache' : 'public, max-age=3600',
+  }
+  const stream = createReadStream(file.path)
+  let finished = false
+  stream.once('open', () => {
+    if (finished || res.destroyed || res.headersSent) {
+      stream.destroy()
+      return
+    }
+    finished = true
+    res.writeHead(status, headers)
+    stream.pipe(res)
   })
-  createReadStream(file.path).pipe(res)
+  stream.on('error', () => {
+    if (finished) {
+      if (!res.writableEnded) res.destroy()
+      return
+    }
+    finished = true
+    if (!res.headersSent) sendError(res, 500, 'Could not read file')
+    else res.destroy()
+  })
+  res.on('close', () => {
+    if (!stream.destroyed) stream.destroy()
+  })
+}
+
+function isAssetPath(pathname) {
+  const last = pathname.slice(pathname.lastIndexOf('/') + 1)
+  return (
+    /\.[A-Za-z0-9]+$/.test(last) ||
+    pathname === '/assets' ||
+    pathname.startsWith('/assets/') ||
+    pathname === '/resident/_expo' ||
+    pathname.startsWith('/resident/_expo/')
+  )
 }
 
 /**
@@ -65,9 +120,16 @@ export async function createOriginServer({ frontendDist, residentDist, apiOrigin
   const log = logPath ? createWriteStream(logPath, { flags: 'a' }) : null
 
   const requests = []
+  log?.on('error', (error) => {
+    console.error(`origin access log error: ${error.message}`)
+  })
   const record = (entry) => {
     requests.push(entry)
-    log?.write(JSON.stringify(entry) + '\n')
+    try {
+      log?.write(JSON.stringify(entry) + '\n')
+    } catch {
+      /* access-log write errors must not crash the origin */
+    }
   }
 
   const proxy = (req, res, path) => {
@@ -75,6 +137,12 @@ export async function createOriginServer({ frontendDist, residentDist, apiOrigin
       method: req.method,
       path,
       demo_header: req.headers['x-haven-demo'] || null,
+    }
+    let recorded = false
+    const finish = (status, extra = {}) => {
+      if (recorded) return
+      recorded = true
+      record({ ...evidence, status, proxied: true, ...extra })
     }
     const upstream = http.request(
       {
@@ -86,15 +154,52 @@ export async function createOriginServer({ frontendDist, residentDist, apiOrigin
         headers: { ...req.headers, host: req.headers.host },
       },
       (upstreamRes) => {
-        res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers)
+        const status = upstreamRes.statusCode || 502
+        if (res.headersSent) {
+          upstreamRes.resume()
+          res.destroy()
+          finish(status, { error: 'response headers already sent' })
+          return
+        }
+        upstreamRes.on('error', (error) => {
+          finish(status, { error: error.message })
+          if (!res.writableEnded) res.destroy()
+        })
+        upstreamRes.on('aborted', () => {
+          finish(status, { error: 'upstream response aborted' })
+          if (!res.writableEnded) res.destroy()
+        })
+        res.on('close', () => {
+          if (!upstreamRes.complete) {
+            finish(status, { error: 'client closed response' })
+            upstreamRes.destroy()
+          }
+        })
+        res.writeHead(status, upstreamRes.headers)
+        upstreamRes.on('end', () => finish(status))
         upstreamRes.pipe(res)
-        upstreamRes.on('end', () => record({ ...evidence, status: upstreamRes.statusCode || 502, proxied: true }))
       },
     )
     upstream.on('error', (error) => {
-      res.writeHead(502, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ error: { code: 'upstream_unavailable', message: error.message } }))
-      record({ ...evidence, status: 502, proxied: true, error: error.message })
+      if (res.headersSent) {
+        res.destroy()
+        finish(res.statusCode || 502, { error: error.message })
+        return
+      }
+      const body = JSON.stringify({ error: { code: 'upstream_unavailable', message: error.message } })
+      res.writeHead(502, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': Buffer.byteLength(body),
+        'Cache-Control': 'no-store',
+      })
+      res.end(body)
+      finish(502, { error: error.message })
+    })
+    req.on('error', () => {
+      upstream.destroy()
+    })
+    res.on('close', () => {
+      if (!res.writableEnded) upstream.destroy()
     })
     req.pipe(upstream)
   }
@@ -114,16 +219,17 @@ export async function createOriginServer({ frontendDist, residentDist, apiOrigin
     }
 
     if (path === '/resident') {
-      res.writeHead(308, { Location: '/resident/' })
+      res.writeHead(308, { Location: `/resident/${url.search}` })
       return res.end()
     }
     if (path === '/dashboard') {
-      res.writeHead(308, { Location: '/dashboard/' })
+      res.writeHead(308, { Location: `/dashboard/${url.search}` })
       return res.end()
     }
     // Older native-app links used /app/. Keep them working on the same origin.
     if (path === '/app' || path.startsWith('/app/')) {
-      res.writeHead(308, { Location: `/resident/${path.slice('/app/'.length)}` })
+      const rest = path === '/app' ? '' : path.slice('/app/'.length)
+      res.writeHead(308, { Location: `/resident/${rest}${url.search}` })
       return res.end()
     }
 
@@ -132,19 +238,33 @@ export async function createOriginServer({ frontendDist, residentDist, apiOrigin
       if (relative) {
         const file = fileAt(resident, relative)
         if (file) return sendFile(res, file)
+        if (isAssetPath(path)) return sendError(res, 404)
       }
       // Expo Router client routes and the document itself fall back to the resident shell.
-      return sendFile(res, fileAt(resident, 'index.html'))
+      const index = fileAt(resident, 'index.html')
+      if (!index) return sendError(res, 500, 'Resident build index.html is missing')
+      return sendFile(res, index)
     }
 
     if (path.startsWith('/dashboard/')) {
-      return sendFile(res, fileAt(frontend, 'index.html'))
+      const relative = path.slice('/dashboard/'.length)
+      if (relative) {
+        const file = fileAt(frontend, relative)
+        if (file && isAssetPath(path)) return sendFile(res, file)
+        if (isAssetPath(path)) return sendError(res, 404)
+      }
+      const index = fileAt(frontend, 'index.html')
+      if (!index) return sendError(res, 500, 'Dashboard build index.html is missing')
+      return sendFile(res, index)
     }
 
-    const file = fileAt(frontend, path.replace(/^\/+/, ''))
+    const file = path === '/' ? null : fileAt(frontend, path.replace(/^\/+/, ''))
     if (file) return sendFile(res, file)
+    if (isAssetPath(path)) return sendError(res, 404)
     // The landing/demo shell is a browser-router SPA.
-    return sendFile(res, fileAt(frontend, 'index.html'))
+    const index = fileAt(frontend, 'index.html')
+    if (!index) return sendError(res, 500, 'Frontend build index.html is missing')
+    return sendFile(res, index)
   })
 
   await new Promise((done, fail) => {

@@ -97,6 +97,20 @@ export async function freePort() {
   })
 }
 
+function resetRuntime() {
+  // Remove previous run evidence and both disposable databases before anything else so an early
+  // crash or an interrupted --serve session can never leave stale results or a half-seeded copy.
+  rmSync(REPORT, { force: true })
+  rmSync(ARTIFACTS, { recursive: true, force: true })
+  rmSync(LOG, { force: true })
+  mkdirSync(ARTIFACTS, { recursive: true })
+  mkdirSync(dirname(DB), { recursive: true })
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    rmSync(DB + suffix, { force: true })
+    rmSync(APP_DB + suffix, { force: true })
+  }
+}
+
 function processRunning(proc) {
   return Boolean(proc) && proc.pid != null && proc.exitCode === null && proc.signalCode === null
 }
@@ -139,26 +153,22 @@ async function waitForGroupExit(pgid, timeoutMs) {
 export async function stopProcess(proc, { graceMs = PROCESS_GRACE_MS } = {}) {
   if (!proc) return
   if (process.platform === 'win32') {
-    if (!processRunning(proc)) return
-    const exited = new Promise((done) => proc.once('exit', done))
-    try {
-      proc.kill('SIGTERM')
-    } catch {
-      /* already gone */
-    }
-    const force = setTimeout(() => {
-      try {
-        proc.kill('SIGKILL')
-      } catch {
-        /* already gone */
+    if (proc.pid == null || !processRunning(proc)) return
+    // Windows has no process-group signalling; taskkill /T stops the whole child tree (uv and its
+    // uvicorn child) before the leader disappears.
+    await new Promise((done) => {
+      let finished = false
+      const finish = () => {
+        if (finished) return
+        finished = true
+        clearTimeout(timer)
+        done()
       }
-    }, graceMs)
-    force.unref?.()
-    try {
-      await Promise.race([exited, sleep(graceMs + 2_000)])
-    } finally {
-      clearTimeout(force)
-    }
+      const timer = setTimeout(finish, Math.max(graceMs, 2_000))
+      const killer = spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' })
+      killer.once('error', finish)
+      killer.once('exit', finish)
+    })
     try {
       proc.kill('SIGKILL')
     } catch {
@@ -244,31 +254,47 @@ function assemble(frontendDist, residentDist) {
  * Start the isolated backend and wait for /health. A process that exits before the health check or
  * never becomes healthy is stopped together with its children before the error is rethrown.
  */
-export async function startBackend({
-  backendDir = join(REPO, 'backend'),
-  appDatabase = APP_DB,
-  demoDatabase = DB,
-  command = 'uv',
-  args = null,
-  port: requestedPort,
-  healthTimeoutMs = HEALTH_TIMEOUT_MS,
-  environment = process.env,
-} = {}) {
-  const port = requestedPort ?? (await freePort())
-  const commandArgs = args ?? ['run', '--locked', 'uvicorn', 'haven.app:app', '--no-proxy-headers', '--host', '127.0.0.1', '--port', String(port)]
+const BACKEND_OUTPUT_LIMIT = 64 * 1024
+
+function isBindConflict(message) {
+  return /EADDRINUSE|address already in use|only one usage of each socket address|errno (?:98|48|10048)/i.test(message)
+}
+
+async function startBackendOnce({
+  cwd,
+  appDatabase,
+  demoDatabase,
+  command,
+  args,
+  port,
+  healthTimeoutMs,
+  environment,
+  signal,
+}) {
+  const commandArgs = args ?? ['run', '--locked', 'python', '-m', 'uvicorn', 'haven.app:app', '--no-proxy-headers', '--host', '127.0.0.1', '--port', String(port)]
   const origin = `http://127.0.0.1:${port}`
   log(`$ DATABASE_PATH=${appDatabase} DEMO_DATABASE_PATH=${demoDatabase} ${[command, ...commandArgs].join(' ')}`)
   const proc = spawn(command, commandArgs, {
-    cwd: backendDir,
+    cwd,
     env: { ...environment, DATABASE_PATH: appDatabase, DEMO_DATABASE_PATH: demoDatabase },
     stdio: ['ignore', 'pipe', 'pipe'],
     detached: process.platform !== 'win32',
   })
   let output = ''
+  let truncated = false
   let exitInfo = null
   let spawnError = null
-  proc.stdout?.on('data', (chunk) => (output += chunk))
-  proc.stderr?.on('data', (chunk) => (output += chunk))
+  const appendOutput = (chunk) => {
+    output += chunk
+    if (output.length > BACKEND_OUTPUT_LIMIT) {
+      output = output.slice(-BACKEND_OUTPUT_LIMIT)
+      truncated = true
+    }
+  }
+  proc.stdout?.on('data', appendOutput)
+  proc.stderr?.on('data', appendOutput)
+  proc.stdout?.on('error', () => {})
+  proc.stderr?.on('error', () => {})
   proc.on('exit', (code, signal) => {
     exitInfo = { code, signal }
   })
@@ -276,26 +302,89 @@ export async function startBackend({
     spawnError = error
   })
   const describe = () => `code ${exitInfo?.code ?? 'null'}, signal ${exitInfo?.signal ?? 'null'}`
-  const withOutput = (message) => (output.trim() ? `${message}\nBackend output:\n${output}` : message)
+  const getOutput = () => (truncated ? `… (earlier output truncated)\n${output}` : output)
+  const withOutput = (message) => (getOutput().trim() ? `${message}\nBackend output:\n${getOutput()}` : message)
   const deadline = Date.now() + healthTimeoutMs
+  let abortReason = null
+  const onAbort = () => {
+    abortReason = signal?.reason instanceof Error ? signal.reason : new Error('Backend startup was aborted')
+    void stopProcess(proc).catch(() => {})
+  }
+  if (signal) {
+    if (signal.aborted) onAbort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+  }
   try {
     while (Date.now() < deadline) {
+      if (abortReason) throw abortReason
       if (spawnError) throw new Error(`Backend failed to spawn: ${spawnError.message}`)
       if (exitInfo) throw new Error(`Backend exited before becoming healthy (${describe()})`)
       try {
         const remaining = Math.max(1, Math.min(1_000, deadline - Date.now()))
         const response = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(remaining) })
-        if (response.ok) return { proc, origin, output: () => output, stop: () => stopProcess(proc) }
+        if (response.ok) {
+          await response.text().catch(() => {})
+          if (abortReason) throw abortReason
+          return { proc, origin, output: getOutput, stop: () => stopProcess(proc) }
+        }
+        await response.text().catch(() => {})
       } catch {
         /* starting: connection refused, reset, or a health probe timed out */
       }
+      if (abortReason) throw abortReason
       await sleep(300)
     }
+    if (abortReason) throw abortReason
     throw new Error(`Backend did not become healthy within ${healthTimeoutMs}ms (${describe()})`)
   } catch (error) {
     await stopProcess(proc).catch(() => {})
     throw new Error(withOutput(error instanceof Error ? error.message : String(error)))
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
   }
+}
+
+export async function startBackend({
+  backendDir = join(REPO, 'backend'),
+  cwd = backendDir,
+  appDatabase = APP_DB,
+  demoDatabase = DB,
+  command = 'uv',
+  args = null,
+  port: requestedPort,
+  healthTimeoutMs = HEALTH_TIMEOUT_MS,
+  environment = process.env,
+  signal = null,
+} = {}) {
+  // freePort closes its probe socket before the child binds, so another process can briefly steal
+  // the port. Retry only for an automatically chosen port and only on an actual bind conflict.
+  const attempts = requestedPort == null ? 3 : 1
+  let lastError = null
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    const port = requestedPort ?? (await freePort())
+    try {
+      return await startBackendOnce({
+        cwd,
+        appDatabase,
+        demoDatabase,
+        command,
+        args,
+        port,
+        healthTimeoutMs,
+        environment,
+        signal,
+      })
+    } catch (error) {
+      lastError = error
+      const message = error instanceof Error ? error.message : String(error)
+      if (attempt < attempts && isBindConflict(message)) {
+        log(`Port ${port} was taken while starting the backend; retrying on another free port…`)
+        continue
+      }
+      throw error
+    }
+  }
+  throw lastError
 }
 
 async function api(origin, path, token, init = {}) {
@@ -578,20 +667,24 @@ function failureReport(state, error) {
 }
 
 async function cleanup(state) {
-  const steps = [
-    ['browser B', () => state.pageB?.close()],
-    ['browser A', () => state.pageA?.close()],
-    ['origin server', () => state.server?.close()],
-    ['backend', () => state.backend?.stop()],
-  ]
-  for (const [name, step] of steps) {
-    try {
-      await step()
-    } catch (error) {
-      // Cleanup is best effort: log it, but keep the original failure (or the passing result).
-      log(`cleanup: ${name} failed (ignored): ${error instanceof Error ? error.message : String(error)}`)
+  if (state.cleanupPromise) return state.cleanupPromise
+  state.cleanupPromise = (async () => {
+    const steps = [
+      ['browser B', () => state.pageB?.close()],
+      ['browser A', () => state.pageA?.close()],
+      ['origin server', () => state.server?.close()],
+      ['backend', () => state.backend?.stop()],
+    ]
+    for (const [name, step] of steps) {
+      try {
+        await step()
+      } catch (error) {
+        // Cleanup is best effort: log it, but keep the original failure (or the passing result).
+        log(`cleanup: ${name} failed (ignored): ${error instanceof Error ? error.message : String(error)}`)
+      }
     }
-  }
+  })()
+  return state.cleanupPromise
 }
 
 export async function main() {
@@ -607,20 +700,38 @@ export async function main() {
     pageA: null,
     pageB: null,
     checks: [],
+    cleanupPromise: null,
+    abortController: new AbortController(),
+    startupPromise: null,
   }
+  const signals = process.platform === 'win32' ? ['SIGINT', 'SIGTERM', 'SIGBREAK'] : ['SIGINT', 'SIGTERM', 'SIGHUP']
+  let signalExit = null
+  const onSignal = (signal) => {
+    if (signalExit) {
+      process.exit(130)
+      return
+    }
+    signalExit = signal
+    const code = signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 129
+    state.abortController.abort(new Error(`Interrupted by ${signal}`))
+    log(`\nReceived ${signal}; stopping browser, origin server and backend…`)
+    void (async () => {
+      try {
+        if (state.stage !== 'report') {
+          writeReport(failureReport(state, new Error(`Interrupted by ${signal}`)))
+        }
+      } catch {
+        /* report is best effort during shutdown */
+      }
+      if (state.startupPromise) await state.startupPromise.catch(() => {})
+      await cleanup(state)
+      process.exit(code)
+    })()
+  }
+  for (const signal of signals) process.on(signal, onSignal)
 
   try {
-    // Remove the previous report before doing anything else so an early crash can never leave an
-    // old pass looking like the result of this run. A running marker is written immediately after.
-    rmSync(REPORT, { force: true })
-    rmSync(ARTIFACTS, { recursive: true, force: true })
-    rmSync(LOG, { force: true })
-    mkdirSync(ARTIFACTS, { recursive: true })
-    mkdirSync(dirname(DB), { recursive: true })
-    for (const suffix of ['', '-wal', '-shm', '-journal']) {
-      rmSync(DB + suffix, { force: true })
-      rmSync(APP_DB + suffix, { force: true })
-    }
+    resetRuntime()
 
     state.stage = 'source'
     writeReport(reportEnvelope(state, 'running'))
@@ -653,7 +764,9 @@ export async function main() {
     assert(existsSync(DB), 'just demo-data did not create the isolated demo database')
 
     state.stage = 'backend'
-    const backend = await startBackend()
+    state.startupPromise = startBackend({ signal: state.abortController.signal })
+    const backend = await state.startupPromise
+    state.startupPromise = null
     state.backend = backend
 
     state.stage = 'origin'
@@ -1226,23 +1339,25 @@ export async function main() {
     if (state.pageA) await state.pageA.screenshot(join(ARTIFACTS, '99-failure.png')).catch(() => {})
     throw error
   } finally {
+    for (const signal of signals) process.removeListener(signal, onSignal)
     await cleanup(state)
   }
 }
 
 async function serveLocal() {
-  mkdirSync(ARTIFACTS, { recursive: true })
-  mkdirSync(dirname(DB), { recursive: true })
+  resetRuntime()
   let backend = null
   let server = null
   let stopping = false
   let finish = () => {}
+  const abortController = new AbortController()
   const stopped = new Promise((done) => {
     finish = done
   })
   const stop = () => {
     if (stopping) return
     stopping = true
+    abortController.abort(new Error('Interrupted while starting the local server'))
     finish()
   }
   const signals = process.platform === 'win32' ? ['SIGINT', 'SIGTERM', 'SIGBREAK'] : ['SIGINT', 'SIGTERM', 'SIGHUP']
@@ -1251,24 +1366,31 @@ async function serveLocal() {
     ensureNodeModules('frontend')
     ensureNodeModules('app')
     prepareBackend()
+    if (stopping) return
     const frontendDist = buildFrontend()
     const residentDist = buildResident()
+    if (stopping) return
     assemble(frontendDist, residentDist)
     run('just', ['demo-data'], {
       cwd: join(REPO, 'backend'),
       env: { ...process.env, DATABASE_PATH: APP_DB, DEMO_DATABASE_PATH: DB },
     })
-    backend = await startBackend()
+    if (stopping) return
+    backend = await startBackend({ signal: abortController.signal })
+    if (stopping) return
     server = await createOriginServer({
       frontendDist: WWW,
       residentDist: join(WWW, 'resident'),
       apiOrigin: backend.origin,
       logPath: LOG,
     })
+    if (stopping) return
     log(`\nHaven is available at ${server.origin}`)
     log(`Isolated data: ${DB}`)
     log('Press Ctrl-C to stop the server.')
     await stopped
+  } catch (error) {
+    if (!stopping) throw error
   } finally {
     for (const signal of signals) process.removeListener(signal, stop)
     await server?.close()

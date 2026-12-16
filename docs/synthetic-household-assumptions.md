@@ -33,7 +33,9 @@ count of one to three. No quantity is inferred from descriptive notes. For
 example, "One dog" remains prose; the count comes from the structured field.
 
 The new keys are additive inside the existing `needs_json` document, so no
-schema migration rewrites families. A profile written before these fields
+schema migration rewrites families. Migration 6 only defensively ensures the
+`reports` table and adds its family/created index for older databases; it does
+not alter stored family or shelter JSON. A profile written before these fields
 existed keeps its original document: omitted keys stay omitted (unknown) when it
 is read, and a later merge update touches only the fields in that request.
 Legacy `needs` keys, including the notes, are preserved.
@@ -66,15 +68,24 @@ freshness.
 
 A household declares demand for a support, not a stock level:
 
-- an accessible place when `mobility` is `wheelchair` or `step_free_access` is
-  `true`;
+- an accessible place when `mobility` is `assisted` or `wheelchair`, or when
+  `step_free_access` is `true`;
 - one powered place when `equipment_power` is `true`;
 - one refrigerated place when `refrigeration` is `true`;
-- `pet_count` animal places when it is a positive integer.
+- pet places equal to a positive `pet_count`; when `pets` is `true` but
+  `pet_count` is absent or `0` (a contradictory legacy combination such as
+  `pets: true, pet_count: 0`), the household still requests pet space but the
+  count is unknown rather than zero.
 
 A household may require several supports at once; the fixed featured profiles
 include a wheelchair user who also needs step-free access, powered equipment,
-refrigeration and pickup. Unknown values do not become requests. Solver
+refrigeration and pickup. An explicit `null` structured flag does not become a
+request, and an unknown pet count is never treated as zero or guessed:
+`resource_deficits` excludes unknown demand, while placement outcomes report an
+unknown pet count as `provisional` (or `requires_intervention` when a shelter
+declares zero pet spaces). In the generated fixture, `pets` and `pet_count` agree
+(`pets: false` has `pet_count: 0`; `pets: true` has a count of one to three), so
+unknown-count handling is exercised by legacy/partial profiles instead. Solver
 enforcement, placement status (`confirmed`, `provisional`,
 `requires_intervention`), reservations and unresolved totals are allocation
 lane behaviour; these fixtures only make the inputs representable.

@@ -14,10 +14,17 @@ npm install
 npm start          # Expo dev server on http://localhost:8081
 ```
 
-- Press `w` for the browser, and sign in with `family@family.com` (`family`) or create an account.
+- Press `w` for the browser, and sign in with `family@family.com` (`family`), which owns the seeded `demo_family_resident` household, or create a new account to exercise onboarding and profile creation.
 - Scan the QR code with Expo Go for a phone. On a phone, set `EXPO_PUBLIC_API_BASE_URL` in `.env` to your computer's LAN IP (see `.env.example`), then restart with `npx expo start --clear`.
 
-For the anonymous public web demo, start the isolated demo backend (`cd ../backend && just demo-seed && just demo-dev`) and launch Expo web with `EXPO_PUBLIC_DEMO_MODE=1 npx expo start --web`.
+The anonymous public web demo must be served on one origin with the API. From the repository root run
+`node scripts/demo-smoke/run.mjs --serve`, which seeds an isolated database, builds the Expo web export
+with `EXPO_PUBLIC_DEMO_MODE=1`, `HAVEN_RESIDENT_BASE_URL=/resident` and
+`EXPO_PUBLIC_API_SAME_ORIGIN=1`, and serves it under `/resident/` next to the shell and API. Standalone
+`EXPO_PUBLIC_DEMO_MODE=1 npx expo start --web` runs on a different port/origin and cannot share the
+demo cookie or satisfy the same-origin mutation check; use it only behind a same-origin proxy or for
+UI inspection without session-backed data.
+
 In web demo mode there is no sign-in: the app creates or resumes a server-side session as `family_0062`, sends same-origin credentials, and serializes first use with the `haven-demo-session` Web Lock. Household edits, help requests and operator report statuses live in that disposable session, not a browser overlay. **Reset demo** resets only this browser’s session and clears its cached resident checklist and unsent messages before reloading; a reset from the shared demo shell clears that cache too.
 
 ## What's in the app

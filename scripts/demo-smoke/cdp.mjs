@@ -12,32 +12,75 @@ import { dirname, join } from 'node:path'
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
 
 export function findChrome() {
-  if (process.env.CHROME_PATH) return process.env.CHROME_PATH
-  const home = process.env.HOME || ''
-  const cache = `${home}/Library/Caches/ms-playwright`
-  const candidates = []
-  try {
-    for (const dir of readdirSync(cache)) {
-      if (dir.startsWith('chromium_headless_shell-')) {
-        candidates.push(`${cache}/${dir}/chrome-headless-shell-mac-arm64/chrome-headless-shell`)
-        candidates.push(`${cache}/${dir}/chrome-headless-shell-mac-x64/chrome-headless-shell`)
-        candidates.push(`${cache}/${dir}/chrome-headless-shell-linux64/chrome-headless-shell`)
-      }
-      if (dir.startsWith('chromium-')) {
-        candidates.push(`${cache}/${dir}/chrome-mac/Chromium.app/Contents/MacOS/Chromium`)
-        candidates.push(`${cache}/${dir}/chrome-linux/chrome`)
-      }
+  if (process.env.CHROME_PATH) {
+    if (!existsSync(process.env.CHROME_PATH)) {
+      throw new Error(`CHROME_PATH does not exist: ${process.env.CHROME_PATH}`)
     }
-  } catch {
-    /* fall through to installed browsers */
+    return process.env.CHROME_PATH
+  }
+  const home = process.env.HOME || process.env.USERPROFILE || ''
+  const localAppData = process.env.LOCALAPPDATA || (home ? join(home, 'AppData/Local') : '')
+  const cacheRoots = [
+    process.env.PLAYWRIGHT_BROWSERS_PATH,
+    home ? join(home, 'Library/Caches/ms-playwright') : '',
+    home ? join(home, '.cache/ms-playwright') : '',
+    localAppData ? join(localAppData, 'ms-playwright') : '',
+  ].filter(Boolean)
+  const candidates = []
+  for (const cache of cacheRoots) {
+    try {
+      for (const dir of readdirSync(cache)) {
+        const root = join(cache, dir)
+        if (dir.startsWith('chromium_headless_shell-')) {
+          candidates.push(
+            join(root, 'chrome-headless-shell-mac-arm64/chrome-headless-shell'),
+            join(root, 'chrome-headless-shell-mac-x64/chrome-headless-shell'),
+            join(root, 'chrome-headless-shell-linux64/chrome-headless-shell'),
+            join(root, 'chrome-headless-shell-win64/chrome-headless-shell.exe'),
+          )
+        }
+        if (dir.startsWith('chromium-')) {
+          candidates.push(
+            join(root, 'chrome-mac/Chromium.app/Contents/MacOS/Chromium'),
+            join(root, 'chrome-linux/chrome'),
+            join(root, 'chrome-linux64/chrome'),
+            join(root, 'chrome-win/chrome.exe'),
+            join(root, 'chrome-win64/chrome.exe'),
+          )
+        }
+      }
+    } catch {
+      /* fall through to installed browsers */
+    }
   }
   candidates.push(
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     '/Applications/Chromium.app/Contents/MacOS/Chromium',
     '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
+    '/snap/bin/chromium',
+    '/opt/google/chrome/chrome',
   )
+  if (process.env.ProgramFiles) {
+    candidates.push(
+      join(process.env.ProgramFiles, 'Google/Chrome/Application/chrome.exe'),
+      join(process.env.ProgramFiles, 'Chromium/Application/chrome.exe'),
+    )
+  }
+  if (process.env['ProgramFiles(x86)']) {
+    candidates.push(
+      join(process.env['ProgramFiles(x86)'], 'Google/Chrome/Application/chrome.exe'),
+      join(process.env['ProgramFiles(x86)'], 'Chromium/Application/chrome.exe'),
+    )
+  }
+  if (localAppData) {
+    candidates.push(
+      join(localAppData, 'Google/Chrome/Application/chrome.exe'),
+      join(localAppData, 'Chromium/Application/chrome.exe'),
+    )
+  }
   const found = candidates.find((path) => path && existsSync(path))
   if (!found) throw new Error('No Chrome executable found. Set CHROME_PATH to a headless-capable browser.')
   return found
@@ -79,6 +122,14 @@ class CdpSession {
   on(method, listener) {
     if (!this.listeners.has(method)) this.listeners.set(method, [])
     this.listeners.get(method).push(listener)
+  }
+
+  off(method, listener) {
+    const listeners = this.listeners.get(method)
+    if (!listeners) return
+    const index = listeners.indexOf(listener)
+    if (index !== -1) listeners.splice(index, 1)
+    if (listeners.length === 0) this.listeners.delete(method)
   }
 
   send(method, params = {}) {
@@ -154,15 +205,57 @@ export class BrowserPage {
     return result.result?.value
   }
 
+  async navigateAndWait(action, label, timeoutMs = 45_000) {
+    let settled = false
+    let frameNavigated = false
+    let loaded = false
+    let finish = () => {}
+    let timer
+    const cleanup = () => {
+      if (timer) clearTimeout(timer)
+      this.session.off('Page.frameNavigated', onFrameNavigated)
+      this.session.off('Page.loadEventFired', onLoad)
+    }
+    const complete = (error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      finish(error || null)
+    }
+    const onFrameNavigated = (params) => {
+      if (params.frame?.parentId) return
+      frameNavigated = true
+      if (loaded) complete()
+    }
+    const onLoad = () => {
+      if (frameNavigated) complete()
+    }
+    const navigation = new Promise((resolve, reject) => {
+      finish = (error) => (error ? reject(error) : resolve())
+      this.session.on('Page.frameNavigated', onFrameNavigated)
+      this.session.on('Page.loadEventFired', onLoad)
+      timer = setTimeout(() => complete(new Error(`Timed out waiting for ${label}`)), timeoutMs)
+    })
+    // The action below can fail before navigation completes; keep the pending promise quiet then.
+    navigation.catch(() => {})
+    try {
+      const result = await action()
+      if (result && result.errorText) throw new Error(`Navigation to ${label} failed: ${result.errorText}`)
+    } catch (error) {
+      complete(error instanceof Error ? error : new Error(String(error)))
+      await navigation.catch(() => {})
+      throw error
+    }
+    await navigation
+    await this.waitFor('document.readyState === "complete"', { label: `load ${label}`, timeoutMs: 10_000 })
+  }
+
   async goto(url) {
-    await this.session.send('Page.navigate', { url })
-    await this.waitFor('document.readyState === "complete"', { label: `load ${url}`, timeoutMs: 45_000 })
+    await this.navigateAndWait(() => this.session.send('Page.navigate', { url }), `load ${url}`)
   }
 
   async reload() {
-    await this.session.send('Page.reload', { ignoreCache: true })
-    await sleep(150)
-    await this.waitFor('document.readyState === "complete"', { label: 'reload', timeoutMs: 45_000 })
+    await this.navigateAndWait(() => this.session.send('Page.reload', { ignoreCache: true }), 'reload')
   }
 
   async waitFor(expression, { label = expression, timeoutMs = 20_000, intervalMs = 150 } = {}) {
@@ -258,60 +351,100 @@ export class BrowserPage {
   }
 }
 
-export async function launchBrowser({ executable = findChrome(), args = [] } = {}) {
+export async function launchBrowser({ executable = findChrome(), args = [], timeoutMs = 15_000 } = {}) {
   const userDataDir = mkdtempSync(join(tmpdir(), 'haven-smoke-chrome-'))
-  const proc = spawn(
-    executable,
-    [
-      '--headless=new',
-      '--remote-debugging-port=0',
-      `--user-data-dir=${userDataDir}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-background-networking',
-      '--disable-component-update',
-      '--disable-default-apps',
-      '--disable-sync',
-      '--disable-extensions',
-      '--mute-audio',
-      '--window-size=1440,1000',
-      'about:blank',
-      ...args,
-    ],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
-  )
-  let stderr = ''
-  proc.stderr?.on('data', (chunk) => {
-    stderr += chunk
-    if (stderr.length > 8000) stderr = stderr.slice(-8000)
-  })
-  const portFile = join(userDataDir, 'DevToolsActivePort')
-  const deadline = Date.now() + 15_000
-  while (!existsSync(portFile)) {
-    if (Date.now() > deadline) {
-      proc.kill('SIGKILL')
-      throw new Error(`Chrome did not expose a debugging port. ${stderr}`)
-    }
-    await sleep(100)
-  }
-  const [port] = readFileSync(portFile, 'utf8').split('\n')
-  let targets = []
-  for (let i = 0; i < 50; i += 1) {
+  let proc = null
+  let session = null
+  const cleanup = () => {
     try {
-      targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()
-      if (targets.some((target) => target.type === 'page')) break
+      session?.close()
     } catch {
-      /* starting */
+      /* ignore */
     }
-    await sleep(100)
+    try {
+      if (proc && proc.exitCode === null) proc.kill('SIGKILL')
+    } catch {
+      /* ignore */
+    }
+    try {
+      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 3 })
+    } catch {
+      /* best effort */
+    }
   }
-  const target = targets.find((item) => item.type === 'page')
-  if (!target) {
-    proc.kill('SIGKILL')
-    throw new Error('Chrome exposed no page target')
+  try {
+    proc = spawn(
+      executable,
+      [
+        '--headless=new',
+        '--remote-debugging-port=0',
+        `--user-data-dir=${userDataDir}`,
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-background-networking',
+        '--disable-component-update',
+        '--disable-default-apps',
+        '--disable-sync',
+        '--disable-extensions',
+        '--mute-audio',
+        '--window-size=1440,1000',
+        'about:blank',
+        ...args,
+      ],
+      { stdio: ['ignore', 'ignore', 'pipe'] },
+    )
+    let stderr = ''
+    let spawnError = null
+    let exited = false
+    proc.on('error', (error) => {
+      spawnError = error
+    })
+    proc.on('exit', () => {
+      exited = true
+    })
+    proc.stderr?.on('data', (chunk) => {
+      stderr += chunk
+      if (stderr.length > 8000) stderr = stderr.slice(-8000)
+    })
+    proc.stderr?.on('error', () => {})
+    const portFile = join(userDataDir, 'DevToolsActivePort')
+    const deadline = Date.now() + timeoutMs
+    let port = null
+    while (!port) {
+      if (spawnError) throw new Error(`Chrome failed to spawn: ${spawnError.message}${stderr ? ` ${stderr}` : ''}`)
+      if (exited) throw new Error(`Chrome exited before exposing a debugging port. ${stderr}`)
+      if (existsSync(portFile)) {
+        try {
+          const [candidate] = readFileSync(portFile, 'utf8').split('\n')
+          if (candidate && /^\d+$/.test(candidate.trim())) port = candidate.trim()
+        } catch {
+          /* the file may still be flushing */
+        }
+      }
+      if (port) break
+      if (Date.now() > deadline) throw new Error(`Chrome did not expose a debugging port. ${stderr}`)
+      await sleep(100)
+    }
+    let targets = []
+    for (let i = 0; i < 50; i += 1) {
+      if (spawnError) throw new Error(`Chrome failed to spawn: ${spawnError.message}`)
+      if (exited) throw new Error(`Chrome exited before exposing a page target. ${stderr}`)
+      try {
+        targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()
+        if (targets.some((target) => target.type === 'page')) break
+      } catch {
+        /* starting */
+      }
+      await sleep(100)
+    }
+    const target = targets.find((item) => item.type === 'page')
+    if (!target) throw new Error(`Chrome exposed no page target. ${stderr}`)
+    session = await CdpSession.connect(target.webSocketDebuggerUrl)
+    const page = new BrowserPage(proc, session, userDataDir)
+    await page.init()
+    return page
+  } catch (error) {
+    cleanup()
+    throw error
   }
-  const session = await CdpSession.connect(target.webSocketDebuggerUrl)
-  const page = new BrowserPage(proc, session, userDataDir)
-  await page.init()
-  return page
 }

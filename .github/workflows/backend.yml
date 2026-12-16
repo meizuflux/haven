@@ -1,0 +1,156 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend (Python 3.14)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      UV_PYTHON: "3.14"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-path: backend/uv.lock
+
+      - name: Install Python 3.14 and sync locked environment
+        run: |
+          uv python install 3.14
+          uv sync --locked
+
+      - name: Lint
+        run: uv run --locked ruff check src tests
+
+      - name: Format check
+        run: uv run --locked ruff format --check src tests
+
+      - name: Type check
+        run: uv run --locked ty check src
+
+      - name: Test
+        run: uv run --locked pytest -q
+
+      - name: Seed disposable demo data and check health and demo bootstrap
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          app_db="$tmp/app.sqlite3"
+          demo_db="$tmp/demo.sqlite3"
+          export DEMO_DATABASE_PATH="$demo_db"
+          export DEMO_SESSION_DIR="$tmp/sessions"
+          DATABASE_PATH="$demo_db" uv run --locked python -m haven.demo_data
+          DATABASE_PATH="$app_db" DEMO_DATABASE_PATH="$demo_db" \
+            uv run --locked python -m uvicorn haven.app:app --no-proxy-headers --host 127.0.0.1 --port 8000 >"$tmp/api.log" 2>&1 &
+          api_pid=$!
+          trap 'kill "$api_pid" 2>/dev/null || true; wait "$api_pid" 2>/dev/null || true' EXIT
+          healthy=0
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1; then
+              healthy=1
+              break
+            fi
+            if ! kill -0 "$api_pid" 2>/dev/null; then
+              cat "$tmp/api.log"
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ "$healthy" -ne 1 ]; then
+            cat "$tmp/api.log"
+            echo "API did not become healthy" >&2
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:8000/health
+          curl -fsS http://127.0.0.1:8000/api/demo/disasters >/dev/null
+          headers="$tmp/headers"
+          cookies="$tmp/cookies"
+          curl -fsS -c "$cookies" -D "$headers" -o /dev/null -X POST \
+            -H 'X-Haven-Demo: 1' \
+            -H 'Origin: http://127.0.0.1:8000' \
+            http://127.0.0.1:8000/api/demo/session
+          grep -i '^set-cookie: haven_demo_session=' "$headers"
+          curl -fsS -b "$cookies" http://127.0.0.1:8000/api/demo/resident/families/family_0062 >/dev/null
+
+  frontend:
+    name: Dashboard (Node 22)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - run: VITE_DEMO_MODE=1 npm run build
+
+  app:
+    name: Resident app (Node 22)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - name: Build one-origin resident web export
+        env:
+          CI: "1"
+          EXPO_NO_TELEMETRY: "1"
+          EXPO_PUBLIC_DEMO_MODE: "1"
+          HAVEN_RESIDENT_BASE_URL: /resident
+          EXPO_PUBLIC_API_SAME_ORIGIN: "1"
+        run: npm run build:web
+
+  harness:
+    name: Demo smoke harness tests (Bun)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - run: bun test scripts/demo-smoke/run.test.mjs scripts/demo-smoke/session-isolation.test.mjs
+
+      - name: Detect Chrome for layout audit tests
+        id: chrome
+        run: |
+          if command -v google-chrome >/dev/null 2>&1 || command -v chromium >/dev/null 2>&1 || [ -x /usr/bin/google-chrome ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Layout audit tests
+        if: steps.chrome.outputs.available == 'true'
+        run: bun test scripts/demo-smoke/layout.test.mjs

@@ -11,3 +11,9 @@ coverage/
 /.worktree/
 __pycache__/
 *.py[cod]
+
+# Local agent tooling and caches
+.agents/
+.codex/
+.impeccable/
+.opencode/

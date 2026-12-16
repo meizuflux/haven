@@ -3,8 +3,8 @@
 // Run with: node --test scripts/demo-smoke/run.test.mjs
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import http, { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
@@ -40,12 +40,17 @@ async function waitForExit(pid, timeoutMs = 3_000) {
   return !alive(pid)
 }
 
-test('an early build failure replaces the old report with a current failed run', () => {
+test('an early build failure replaces the old report and stale runtime evidence', () => {
   const runtime = temporaryRuntime()
   try {
-    mkdirSync(runtime, { recursive: true })
+    mkdirSync(join(runtime, 'artifacts'), { recursive: true })
+    mkdirSync(join(runtime, 'db'), { recursive: true })
     const reportPath = join(runtime, 'report.json')
     writeFileSync(reportPath, JSON.stringify({ status: 'passed', old_marker: true, generated_at: '2000-01-01T00:00:00.000Z' }))
+    writeFileSync(join(runtime, 'artifacts', 'stale.png'), 'old')
+    writeFileSync(join(runtime, 'access.jsonl'), '{"old":true}\n')
+    writeFileSync(join(runtime, 'db', 'demo.sqlite3'), 'old seed')
+    writeFileSync(join(runtime, 'db', 'app.sqlite3'), 'old app')
 
     const started = Date.now()
     const result = spawnSync(process.execPath, [RUN, '--no-build'], {
@@ -65,6 +70,10 @@ test('an early build failure replaces the old report with a current failed run',
     assert.ok(report.run_id.length > 0)
     assert.ok(Date.parse(report.generated_at) >= started - 1_000, 'report timestamp is not from this run')
     assert.deepEqual(report.checks, [])
+    assert.equal(existsSync(join(runtime, 'artifacts', 'stale.png')), false, 'stale artifact survived')
+    assert.equal(existsSync(join(runtime, 'access.jsonl')), false, 'stale access log survived')
+    assert.equal(existsSync(join(runtime, 'db', 'demo.sqlite3')), false, 'stale demo database survived')
+    assert.equal(existsSync(join(runtime, 'db', 'app.sqlite3')), false, 'stale application database survived')
   } finally {
     rmSync(runtime, { recursive: true, force: true })
   }
@@ -212,15 +221,15 @@ test('the origin proxy preserves the browser Host header and query string', asyn
     assert.equal(seen[0].url, '/api/echo?disaster_id=golden_gate_hurricane')
     assert.equal(seen[0].demo, '1', 'proxy dropped the demo mutation header')
     assert.equal(origin.requests.at(-1)?.demo_header, '1', 'origin log missed the demo mutation header')
+    await response.text()
   } finally {
+    upstream.closeAllConnections?.()
     await origin.close()
     await new Promise((done) => upstream.close(done))
     rmSync(runtime, { recursive: true, force: true })
   }
 })
-test('one origin redirects /app links and preserves the browser Host for the API', async () => {
-  const http = await import('node:http')
-  const { createOriginServer } = await import('./serve.mjs')
+test('one origin redirects /app links with query strings and preserves the browser Host for the API', async () => {
   const runtime = temporaryRuntime()
   const frontend = join(runtime, 'frontend')
   const resident = join(runtime, 'resident')
@@ -228,7 +237,7 @@ test('one origin redirects /app links and preserves the browser Host for the API
   mkdirSync(resident, { recursive: true })
   writeFileSync(join(frontend, 'index.html'), 'frontend')
   writeFileSync(join(resident, 'index.html'), 'resident')
-  const upstream = http.createServer((req, res) => {
+  const upstream = createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ host: req.headers.host }))
   })
@@ -239,9 +248,18 @@ test('one origin redirects /app links and preserves the browser Host for the API
     apiOrigin: `http://127.0.0.1:${upstream.address().port}`,
   })
   try {
-    const redirect = await fetch(`${server.origin}/app/family_0062`, { redirect: 'manual' })
-    assert.equal(redirect.status, 308)
-    assert.equal(redirect.headers.get('location'), '/resident/family_0062')
+    for (const [from, to] of [
+      ['/resident', '/resident/'],
+      ['/resident?resident=family_0062', '/resident/?resident=family_0062'],
+      ['/dashboard?tab=logs', '/dashboard/?tab=logs'],
+      ['/app/family_0062?x=1&y=2', '/resident/family_0062?x=1&y=2'],
+      ['/app', '/resident/'],
+    ]) {
+      const redirect = await fetch(`${server.origin}${from}`, { redirect: 'manual' })
+      assert.equal(redirect.status, 308, from)
+      assert.equal(redirect.headers.get('location'), to, from)
+      await redirect.text()
+    }
 
     const host = await new Promise((done, fail) => {
       const request = http.request(
@@ -264,8 +282,148 @@ test('one origin redirects /app links and preserves the browser Host for the API
     })
     assert.equal(host, 'demo.example')
   } finally {
+    upstream.closeAllConnections?.()
     await server.close()
     await new Promise((done) => upstream.close(done))
+    rmSync(runtime, { recursive: true, force: true })
+  }
+})
+
+test('missing static assets return 404 instead of the SPA HTML and route fallbacks stay 200', async () => {
+  const runtime = temporaryRuntime()
+  const frontend = join(runtime, 'frontend')
+  const resident = join(runtime, 'resident')
+  mkdirSync(frontend, { recursive: true })
+  mkdirSync(resident, { recursive: true })
+  writeFileSync(join(frontend, 'index.html'), '<!doctype html><title>frontend</title>')
+  writeFileSync(join(resident, 'index.html'), '<!doctype html><title>resident</title>')
+  const upstream = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"ok":true}')
+  })
+  await new Promise((done) => upstream.listen(0, '127.0.0.1', done))
+  const server = await createOriginServer({
+    frontendDist: frontend,
+    residentDist: resident,
+    apiOrigin: `http://127.0.0.1:${upstream.address().port}`,
+  })
+  try {
+    for (const asset of ['/assets/missing.js', '/missing.css', '/resident/_expo/static/missing.js']) {
+      const response = await fetch(`${server.origin}${asset}`)
+      assert.equal(response.status, 404, asset)
+      assert.match(response.headers.get('content-type') || '', /^text\/plain/, asset)
+      await response.text()
+    }
+    for (const [route, expected] of [
+      ['/', 'frontend'],
+      ['/dashboard/families/family_0001', 'frontend'],
+      ['/resident/', 'resident'],
+      ['/resident/check', 'resident'],
+    ]) {
+      const response = await fetch(`${server.origin}${route}`)
+      assert.equal(response.status, 200, route)
+      assert.match(response.headers.get('content-type') || '', /^text\/html/, route)
+      assert.match(await response.text(), new RegExp(expected), route)
+    }
+  } finally {
+    upstream.closeAllConnections?.()
+    await server.close()
+    await new Promise((done) => upstream.close(done))
+    rmSync(runtime, { recursive: true, force: true })
+  }
+})
+
+test('a missing resident index is a handled 500 rather than a null dereference', async () => {
+  const runtime = temporaryRuntime()
+  const frontend = join(runtime, 'frontend')
+  const resident = join(runtime, 'resident')
+  mkdirSync(frontend, { recursive: true })
+  mkdirSync(resident, { recursive: true })
+  writeFileSync(join(frontend, 'index.html'), '<!doctype html><title>frontend</title>')
+  const upstream = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"ok":true}')
+  })
+  await new Promise((done) => upstream.listen(0, '127.0.0.1', done))
+  const server = await createOriginServer({
+    frontendDist: frontend,
+    residentDist: resident,
+    apiOrigin: `http://127.0.0.1:${upstream.address().port}`,
+  })
+  try {
+    const response = await fetch(`${server.origin}/resident/`)
+    assert.equal(response.status, 500)
+    await response.text()
+    const health = await fetch(`${server.origin}/api/ping`)
+    assert.equal(health.status, 200)
+    await health.text()
+  } finally {
+    upstream.closeAllConnections?.()
+    await server.close()
+    await new Promise((done) => upstream.close(done))
+    rmSync(runtime, { recursive: true, force: true })
+  }
+})
+
+test('backend output is capped while retaining the tail in failure diagnostics', async () => {
+  const runtime = temporaryRuntime()
+  try {
+    const script = `process.stdout.write('x'.repeat(200000)); process.stderr.write('FINAL-MARKER'); setTimeout(() => {}, 1000)`
+    await assert.rejects(
+      startBackend({
+        command: process.execPath,
+        args: ['-e', script],
+        cwd: runtime,
+        appDatabase: join(runtime, 'app.sqlite3'),
+        demoDatabase: join(runtime, 'demo.sqlite3'),
+        port: await freePort(),
+        healthTimeoutMs: 500,
+      }),
+      (error) => {
+        assert.match(error.message, /FINAL-MARKER/)
+        assert.match(error.message, /earlier output truncated/)
+        assert.ok(error.message.length < 90_000, `diagnostic grew to ${error.message.length} chars`)
+        return true
+      },
+    )
+  } finally {
+    rmSync(runtime, { recursive: true, force: true })
+  }
+})
+
+test('startBackend retries an automatically chosen port on EADDRINUSE', { skip: process.platform === 'win32' }, async () => {
+  const runtime = temporaryRuntime()
+  const marker = join(runtime, 'attempts')
+  const wrapper = join(runtime, 'fake-backend.mjs')
+  try {
+    const script = `#!${process.execPath}
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import http, { createServer } from 'node:http'
+const params = process.argv.slice(2)
+const port = Number(params[params.indexOf('--port') + 1])
+const attempts = existsSync(${JSON.stringify(marker)}) ? Number(readFileSync(${JSON.stringify(marker)}, 'utf8')) : 0
+writeFileSync(${JSON.stringify(marker)}, String(attempts + 1))
+if (attempts === 0) {
+  console.error('Error: listen EADDRINUSE: address already in use 127.0.0.1')
+  process.exit(1)
+}
+createServer((req, res) => {
+  res.writeHead(200, { 'content-type': 'application/json' })
+  res.end('{"status":"ok"}')
+}).listen(port, '127.0.0.1')
+`
+    writeFileSync(wrapper, script, { mode: 0o755 })
+    chmodSync(wrapper, 0o755)
+    const backend = await startBackend({
+      command: wrapper,
+      cwd: runtime,
+      appDatabase: join(runtime, 'app.sqlite3'),
+      demoDatabase: join(runtime, 'demo.sqlite3'),
+      healthTimeoutMs: 10_000,
+    })
+    await backend.stop()
+    assert.equal(Number(readFileSync(marker, 'utf8')), 2, 'backend did not retry after the bind conflict')
+  } finally {
     rmSync(runtime, { recursive: true, force: true })
   }
 })

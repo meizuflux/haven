@@ -1,0 +1,18 @@
+{
+  "name": "haven",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Haven — disaster response coordination",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test:harness": "bun test scripts/demo-smoke/run.test.mjs scripts/demo-smoke/session-isolation.test.mjs",
+    "test:session-isolation": "bun test scripts/demo-smoke/session-isolation.test.mjs",
+    "test:layout": "bun test scripts/demo-smoke/layout.test.mjs",
+    "test:harness:node": "node --test scripts/demo-smoke/run.test.mjs scripts/demo-smoke/session-isolation.test.mjs",
+    "test:layout:node": "node --test scripts/demo-smoke/layout.test.mjs",
+    "smoke": "node scripts/demo-smoke/run.mjs",
+    "serve": "node scripts/demo-smoke/run.mjs --serve"
+  }
+}

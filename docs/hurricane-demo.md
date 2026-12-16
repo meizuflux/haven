@@ -3,7 +3,7 @@
 Haven is now a hurricane evacuation app. This document is the add-on contract for the live demo:
 a hurricane status (peace or active), an "Initiate hurricane" control, an evacuation preview that
 compares Haven's personalized allocation with the old nearest-shelter approach, and the household
-app's reaction. It extends the existing API; no existing endpoint changes shape.
+app's reaction. It extends the existing API; existing endpoints only gain additive optional fields.
 
 ## Runtime and storage
 
@@ -56,7 +56,9 @@ public `/api/demo/...` preview routes stay anonymous and read-only.
 
 ### Hurricane status
 
-Stored in table `hurricane_status` (migration 4). A disaster with no row is in `peace`.
+Stored in table `hurricane_status` (migration 4; the current schema version is 6, where migration 6
+adds the reports/history index without rewriting family or shelter JSON). A disaster with no row is
+in `peace`.
 
 ```
 HurricaneStatus = {
@@ -85,11 +87,14 @@ HurricaneStatus = {
 3. records activity `hurricane_initiated` (ref kind `disaster`, ref id the disaster id), summary
    `"{name} (Category {category}) initiated: personalized assignments published to {n} households"`.
 
-Assignments are not recomputed here: `current_assignments` is already kept current by every
-family/shelter change and at startup, so publishing is instant.
+Assignments are not recomputed by initiate: the currently published ledger is used as-is, so
+issuing the order is instant. While the operation is active, planning edits invalidate pending
+drafts but leave the published ledger and plans untouched until an operator previews and publishes
+a reviewed allocation draft; startup reconciliation also leaves active operations alone.
 
 **Reset** is idempotent. It deletes the status row, the broadcast created by initiate (and its
-`broadcast_targets` row and activity entries), and the disaster's `hurricane_initiated` activity.
+`broadcast_targets` row and activity entries), the disaster's `hurricane_initiated` activity, and any
+allocation draft/published diagnostics state for the disaster.
 
 ### Evacuation preview (nearest shelter vs. personalized)
 
@@ -114,7 +119,13 @@ EvacuationPreview = {
   "naive": EvacuationMetrics,
   "personalized": EvacuationMetrics
 }
-Destination = {"shelter_id": str | null, "distance_km": float | null, "unmet": [Requirement]}
+Destination = {
+  "shelter_id": str | null,
+  "distance_km": float | null,
+  "unmet": [Requirement],
+  "placement_status": "confirmed" | "provisional" | "requires_intervention",
+  "reasons": [str]
+}
 Requirement = "medication" | "medical_staff" | "wheelchair_accessible" | "pets" | "child_friendly" | "special_care"
 EvacuationMetrics = {
   "households": int,
@@ -131,14 +142,38 @@ EvacuationMetrics = {
   "travel": {"mean_km": float | null, "p95_km": float | null, "max_km": float | null,
              "total_km": float, "no_car_mean_km": float | null},
   "shelters": [{"shelter_id": str, "name": str, "people": int, "total_people": int,
-                "utilization": float | null, "people_over_capacity": int, "unmet_households": int}]
+                "utilization": float | null, "people_over_capacity": int, "unmet_households": int}],
+  "placement_outcomes": {"confirmed": int, "provisional": int, "requires_intervention": int},
+  "placement_reasons": {str: int},        # counts of each reason across households
+  "resource_deficits": {"accessible_spaces": int, "powered_spaces": int,
+                        "refrigerated_spaces": int, "pet_spaces": int}
 }
 ```
+`EvacuationPreview` may also include `diagnostics` (solver profile, status, elapsed time, and stages)
+from the stored published allocation workflow state. `placement_status`/`reasons` classify each
+destination through the same `placement_outcomes` rules used by plans: `confirmed`, `provisional`
+(unknown counts, unknown demand, or pending pickup transport), or `requires_intervention` (missing or
+closed destination, unmet requirement, capacity overflow, or quantified support shortage).
+`resource_deficits` counts units of known demand over quantified shelter counts; unknown shelter
+counts and unknown demand are excluded, never invented. Zero-count keys may be omitted from
+`placement_outcomes` and `placement_reasons` (treat a missing status as zero within a reported map;
+an absent map is unknown). `placement_reasons` tallies reasons such as
+`no_destination`, `destination_unknown`, `people_capacity_unknown`,
+`people_capacity_overflow`, `pickup_pending`, `unsupported:<requirement>`, and
+`<resource>_shortage`/`<resource>_unknown`/`<resource>_demand_unknown`.
 
 `REQUIREMENTS` order is `medication, medical_staff, wheelchair_accessible, pets, child_friendly,
-special_care`. A household's requirements and a destination's unmet list use the same rules as the
-allocator's `compatibility_mismatches` (medication means an immediate-medication need at a shelter
-whose medication label is not `available` or `limited`).
+special_care`. A household's `requirements` and a destination's `unmet` list use the same rules as
+the allocator's `compatibility_mismatches` against a bare shelter, filtered to those six keys
+(medication means an immediate-medication need at a shelter whose medication label is not
+`available` or `limited`; `wheelchair_accessible` remains driven by accessibility notes; pet
+demand comes from `pets` or a positive `pet_count`, with a missing/contradictory count treated as
+unknown rather than zero). Quantified support demand and shortage, including accessible spaces for
+assisted or wheelchair mobility, powered/refrigerated spaces, and pet spaces, are reflected in
+`placement_status`, `reasons`, `placement_reasons`, and `resource_deficits` rather than added to the
+six-key `Requirement` list. See
+[synthetic household assumptions](synthetic-household-assumptions.md#demand-interpretation) for the
+demand rules.
 
 ### Offline comparison script
 
@@ -178,16 +213,19 @@ needs `VITE_DEMO_MODE=1`, `EXPO_PUBLIC_DEMO_MODE=1`, and `DEMO_DATABASE_PATH`; s
 
 **Stop the API before running `just demo-data` or any other command that replaces a database.**
 `just demo-data` deletes and recreates `DATABASE_PATH` (or `DEMO_DATABASE_PATH` when set) and
-discards its accounts, records, and sessions. `just demo-seed` rebuilds only the isolated demo seed.
-`just schema` is non-destructive. From a clean checkout, `node scripts/demo-smoke/run.mjs --serve`
-avoids touching either configured database.
+discards its accounts, records, and sessions. Both `just demo-data` and `just demo-seed` refuse an
+existing non-empty database without the demo `demo_seed` marker unless `HAVEN_DEMO_DATA_FORCE=1`;
+`just demo-seed` rebuilds only the isolated demo seed. `just schema` is non-destructive. From a
+clean checkout, `node scripts/demo-smoke/run.mjs --serve` avoids touching either configured
+database.
 
 Sign in to the dashboard as `gov@gov.com` (password `gov`) and to the household app as
-`family@family.com` (password `family`). Then: show the green peace dashboard and the household's plan on the phone →
-**Preview evacuation**, play "Nearest shelter" and point at the red households and the
-over-capacity shelters → switch to "Haven personalized" → **Initiate hurricane** (the phone shows the
-evacuation order within 30 seconds) → **Stop disaster** to rehearse again. Keep the
-dashboard tab in front while the animation plays; browsers pause animation in background tabs.
+`family@family.com` (password `family`), which owns the seeded `demo_family_resident` household.
+Then: show the green peace dashboard and the household's plan on the phone → **Preview evacuation**,
+play "Nearest shelter" and point at the red households and the over-capacity shelters → switch to
+"Haven personalized" → **Initiate hurricane** (the phone shows the evacuation order within 30
+seconds) → **Stop disaster** to rehearse again. Keep the dashboard tab in front while the animation
+plays; browsers pause animation in background tabs.
 
 The anonymous demo resident is `family_0062` (the same household the resident web demo opens). Its
 help reports are available at `/api/demo/resident/families/family_0062/reports` and in the
@@ -198,11 +236,13 @@ remove it; families see it like any broadcast to all households.
 
 ## Demo household
 
-`just demo-data` also gives `family@family.com` a household profile: 2 adults, 1 child, a pet,
-immediate medication (insulin), a wheelchair-accessible entrance need and no car, placed where the
-nearest shelter has no medical staff or medication. Nearest-shelter routing would fail them; Haven's
-plan sends them to a shelter that supports every need. The anonymous demo resident is the synthetic
-`family_0062`; it is a separate record in the disposable seed.
+`just demo-data` gives `family@family.com` a seeded household profile, `demo_family_resident`: 2
+adults, 1 child, 1 pet, immediate medication (insulin), a wheelchair-accessible entrance need and no
+car, placed at `DEMO_FAMILY_LOCATION` where the nearest shelter has no medical staff. Nearest-shelter
+routing fails it; Haven's plan assigns a compatible shelter, as verified by
+`backend/tests/test_demo_data.py`. The anonymous demo resident is the synthetic `family_0062`; it is
+a separate record in the disposable seed. Register a new account to exercise profile creation
+independently.
 
 ## Production one-origin deployment
 
@@ -216,7 +256,9 @@ and `/app/*` to `/resident/`. Proxy `/api/`, `/health`, and `/schema` to the sin
 - The session cookie is `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` on HTTPS. Session-bound
   API responses are `Cache-Control: no-store`; HTML documents should be `no-store` as well.
 - Run one API worker. The session registry and locks are in-process, with `DEMO_SESSION_MAX`
-  (default 32) and `DEMO_SESSION_IDLE_SECONDS` (default 3600) bounds. Copies are removed on restart.
+  (default 32) and `DEMO_SESSION_IDLE_SECONDS` (default 3600) bounds. Startup removes each process's
+  own previous snapshots and, in a bounded pass, instance trees proven to belong to stopped Haven
+  processes; live servers and unrelated entries are left untouched.
 - Keep `DEMO_DATABASE_PATH` outside the web root and point `DEMO_SESSION_DIR` at private temporary
   storage that contains no seed or application database.
 - Do not expose the application API or resident build on a second hostname; the browser cookie and
