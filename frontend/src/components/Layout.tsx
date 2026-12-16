@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { Suspense, useEffect, useState } from 'react'
 import { Link, NavLink, Outlet } from 'react-router-dom'
 import {
   Bell, ChevronDown, CloudLightning, FileText, LayoutDashboard, LogOut, Map, Megaphone, RefreshCw, RotateCcw, Route, Send, Users,
@@ -24,6 +24,10 @@ const NAV_ICONS: Record<NavIcon, LucideIcon> = {
 }
 
 type HurricaneDialog = { kind: 'initiate' | 'reset'; disasterId: string | null }
+
+export function PageLoading({ label = 'Loading page…' }: { label?: string }) {
+  return <div className="hx-page-loading" role="status">{label}</div>
+}
 
 export default function Layout() {
   const { user, logout } = useAuth()
@@ -113,7 +117,9 @@ export default function Layout() {
         {errs.length > 0 ? (
           <div className="hx-errors" role="alert">{errs.map(([k, v]) => <div key={k}><strong>{k}:</strong> {v}</div>)}</div>
         ) : <div />}
-        <main className="hx-content"><Outlet /></main>
+        <main className="hx-content">
+          <Suspense fallback={<PageLoading />}><Outlet /></Suspense>
+        </main>
       </div>
       {openDialog?.kind === 'initiate' && <InitiateHurricaneDialog onClose={() => setDialog(null)} />}
       {openDialog?.kind === 'reset' && <ResetHurricaneDialog onClose={() => setDialog(null)} />}

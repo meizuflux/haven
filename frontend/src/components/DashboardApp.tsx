@@ -1,19 +1,22 @@
-import { useEffect } from 'react'
+import { lazy, useEffect } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 import { useAuth } from '../auth'
 import { DataProvider } from '../data'
 import { isDemoMode } from '../demo/mode'
 import Login from './Login'
 import Layout from './Layout'
-import CommandCenter from '../pages/CommandCenter'
-import Alerts from '../pages/Alerts'
-import Families from '../pages/Families'
-import FamilyDetail from '../pages/FamilyDetail'
-import MapPage from '../pages/MapPage'
-import Broadcasts from '../pages/Broadcasts'
-import FamilyReports from '../pages/FamilyReports'
-import Logistics from '../pages/Logistics'
-import EvacuationPreview from '../pages/EvacuationPreview'
+
+// Route-level chunks keep map/Leaflet code and heavy screens off the initial
+// dashboard load. Layout's Suspense boundary catches these inside the shell.
+const CommandCenter = lazy(() => import('../pages/CommandCenter'))
+const Alerts = lazy(() => import('../pages/Alerts'))
+const Families = lazy(() => import('../pages/Families'))
+const FamilyDetail = lazy(() => import('../pages/FamilyDetail'))
+const MapPage = lazy(() => import('../pages/MapPage'))
+const Broadcasts = lazy(() => import('../pages/Broadcasts'))
+const FamilyReports = lazy(() => import('../pages/FamilyReports'))
+const Logistics = lazy(() => import('../pages/Logistics'))
+const EvacuationPreview = lazy(() => import('../pages/EvacuationPreview'))
 
 // The operator dashboard is its own app under /dashboard. The demo shell embeds it in an iframe so the
 // dashboard's navigation never replaces the landing page or the view switcher.

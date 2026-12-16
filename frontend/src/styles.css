@@ -5,6 +5,8 @@
 
 html, body, #root { height: 100%; margin: 0; }
 body { background: #121b25; color-scheme: dark; }
+.app-loading { display: grid; place-items: center; height: 100%; color: #94a5b7; font: 500 13px/1.4 'Public Sans', ui-sans-serif, system-ui, sans-serif; background: #121b25; }
+.hx-page-loading { padding: 24px; color: var(--muted); font-size: 13px; }
 .hx {
   --bg: #121b25;
   --rail: #0f1720;
