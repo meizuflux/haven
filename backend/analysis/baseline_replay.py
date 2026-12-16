@@ -39,6 +39,10 @@ def conclusion(status: str) -> str:
     return "unproven"
 
 
+def canonical_sha256(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
@@ -47,19 +51,31 @@ def main(argv=None) -> int:
     parser.add_argument("--revision", default="33bca099")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
-    profiles = args.profiles.split(",")
-    if any(profile not in PRIORITY_PROFILES for profile in profiles):
+    profiles = [profile.strip() for profile in args.profiles.split(",") if profile.strip()]
+    if not profiles or any(profile not in PRIORITY_PROFILES for profile in profiles):
         parser.error(f"Profiles must be chosen from {', '.join(PRIORITY_PROFILES)}")
-    payload = json.loads(args.fixture.read_text())
+    fixture_bytes = args.fixture.read_bytes()
+    payload = json.loads(fixture_bytes)
     cases = payload.get("cases") if isinstance(payload, dict) else payload
-    if not cases:
+    if not isinstance(cases, list) or not cases:
         parser.error("Fixture contains no cases")
+    fixture_sha256 = hashlib.sha256(fixture_bytes).hexdigest()
+    cases_sha256 = canonical_sha256(cases)
+    if (
+        isinstance(payload, dict)
+        and "cases_sha256" in payload
+        and payload["cases_sha256"] != cases_sha256
+    ):
+        parser.error("Fixture cases_sha256 does not match its cases")
 
     results: list[dict[str, Any]] = []
     for fixture_case in cases:
         families = fixture_case["families"]
         shelters = fixture_case["shelters"]
         previous = fixture_case.get("previous") or {}
+        input_sha256 = canonical_sha256(
+            {"families": families, "shelters": shelters, "previous": previous}
+        )
         nearest = allocate_nearest(families, shelters)
         nearest_metrics, _ = analyze(families, shelters, nearest, {})
         for profile in profiles:
@@ -87,6 +103,7 @@ def main(argv=None) -> int:
                     "search": search,
                     "runtime_seconds": round(runtime, 6),
                     "revision": args.revision,
+                    "input_sha256": input_sha256,
                 }
             )
             print(
@@ -106,6 +123,9 @@ def main(argv=None) -> int:
                 "allocator_sha256": hashlib.sha256(
                     Path(allocation_policy.__file__).read_bytes()
                 ).hexdigest(),
+                "fixture_path": str(args.fixture.resolve()),
+                "fixture_sha256": fixture_sha256,
+                "cases_sha256": cases_sha256,
                 "ortools_version": ortools.__version__,
                 "python_version": sys.version.split()[0],
                 "seconds_per_case": args.seconds,

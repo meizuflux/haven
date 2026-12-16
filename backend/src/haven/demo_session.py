@@ -21,17 +21,24 @@ import os
 import secrets
 import shutil
 import stat
+import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
+from http.cookies import SimpleCookie
 from pathlib import Path
 
 import apsw
 from litestar import Request, Response, post
 from litestar.exceptions import HTTPException
 
-from haven.auth import AuthenticatedUser, reset_request_user, set_request_user
-from haven.db import demo_database_path, reset_request_database, set_request_database
+from haven.auth import (
+    AuthenticatedUser,
+    request_is_https,
+    reset_request_user,
+    set_request_user,
+)
+from haven.db import demo_database_path, paths_alias, reset_request_database, set_request_database
 from haven.demo_data import DEMO_DISASTER_ID, DEMO_SEED_VERSION
 from haven.demo_scope import (
     DEMO_COOKIE,
@@ -47,16 +54,38 @@ from haven.demo_scope import (
 
 
 def _process_start_time(pid: int) -> int | None:
-    """Return a Linux process start time, used to detect PID reuse."""
+    """Return a stable process start time, used to detect PID reuse."""
     try:
         raw = Path(f"/proc/{pid}/stat").read_bytes()
     except OSError:
+        raw = None
+    if raw is not None:
+        try:
+            # The comm field is parenthesised and may itself contain spaces or parentheses.
+            fields = raw.rsplit(b")", 1)[1].split()
+            return int(fields[19])
+        except IndexError, ValueError:
+            return None
+    if pid <= 0:
+        return None
+    # macOS and other Unix systems without procfs: parse ps' stable start timestamp.
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            check=False,
+            env={**os.environ, "LC_ALL": "C"},
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = " ".join(result.stdout.split())
+    if result.returncode != 0 or not text:
         return None
     try:
-        # The comm field is parenthesised and may itself contain spaces or parentheses.
-        fields = raw.rsplit(b")", 1)[1].split()
-        return int(fields[19])
-    except IndexError, ValueError:
+        return int(time.mktime(time.strptime(text, "%a %b %d %H:%M:%S %Y")))
+    except (OverflowError, ValueError):
         return None
 
 
@@ -82,6 +111,7 @@ class Session:
 
 
 _sessions: dict[str, Session] = {}
+_pending_sessions = 0
 _registry_lock = asyncio.Lock()
 
 
@@ -297,10 +327,14 @@ async def _verified_seed() -> Path:
         raise _fail("demo_not_configured", "The public demo is not configured.")
     try:
         seed = configured.expanduser().resolve(strict=True)
-        application = _application_path().resolve(strict=False)
+        application = _application_path().expanduser()
     except (OSError, RuntimeError) as exc:
         raise _fail("demo_not_configured", "The public demo is not configured.") from exc
-    if seed == application or not seed.is_file():
+    if (
+        paths_alias(seed, application)
+        or seed == application.resolve(strict=False)
+        or not seed.is_file()
+    ):
         raise _fail("demo_not_configured", "The public demo is not configured.")
     try:
         connection = await apsw.Connection.as_async(str(seed), flags=apsw.SQLITE_OPEN_READONLY)
@@ -350,28 +384,53 @@ async def _new_session(token: str | None = None, replacing: Session | None = Non
     """Create a private snapshot, enforcing the bounded session registry.
 
     ``replacing`` lets a reset reuse its own slot even when the registry is at
-    capacity, so one visitor can never deadlock the only available copy.
+    capacity, so one visitor can never deadlock the only available copy. The
+    expensive seed snapshot runs outside the global registry lock, while a
+    pending-slot reservation keeps concurrent creates within the capacity limit.
     """
+    global _pending_sessions
     seed = await _verified_seed()
+    opaque = token or secrets.token_urlsafe(32)
+    reserves_slot = replacing is None
     async with _registry_lock:
         _cleanup_locked()
-        if replacing is None and len(_sessions) >= _max_sessions():
+        if replacing is not None and _sessions.get(opaque) is not replacing:
+            raise _fail("unauthorized", "Demo session expired or is missing.", 401)
+        active = len(_sessions) - (0 if replacing is None else 1) + _pending_sessions
+        if active >= _max_sessions():
             raise _fail("demo_busy", "The demo is temporarily at capacity.", 503)
-        opaque = token or secrets.token_urlsafe(32)
-        directory = _instance_directory(_session_root()) / f"session-{secrets.token_hex(16)}"
+        if reserves_slot:
+            _pending_sessions += 1
+    directory: Path | None = None
+    committed = False
+    try:
         try:
+            directory = _instance_directory(_session_root()) / f"session-{secrets.token_hex(16)}"
             directory.mkdir(mode=0o700)
             copy = directory / "session.sqlite3"
             await asyncio.to_thread(_snapshot_seed, seed, copy)
             copy.chmod(0o600)
         except BaseException as exc:
-            shutil.rmtree(directory, ignore_errors=True)
-            if isinstance(exc, HTTPException):
+            if directory is not None:
+                shutil.rmtree(directory, ignore_errors=True)
+            if isinstance(exc, (HTTPException, asyncio.CancelledError)):
                 raise
             raise _fail("demo_unavailable", "Demo session storage is unavailable.", 503) from exc
         session = Session(opaque, copy, time.monotonic(), time.monotonic(), asyncio.Lock())
-        _sessions[opaque] = session
-        return session
+        async with _registry_lock:
+            if replacing is not None and _sessions.get(opaque) is not replacing:
+                raise _fail("unauthorized", "Demo session expired or is missing.", 401)
+            if replacing is None and len(_sessions) + _pending_sessions > _max_sessions():
+                raise _fail("demo_busy", "The demo is temporarily at capacity.", 503)
+            _sessions[opaque] = session
+            committed = True
+            return session
+    finally:
+        if directory is not None and not committed:
+            shutil.rmtree(directory, ignore_errors=True)
+        if reserves_slot:
+            async with _registry_lock:
+                _pending_sessions -= 1
 
 
 def _remove_session(session: Session) -> None:
@@ -405,10 +464,14 @@ async def _acquire(token: str | None) -> Session | None:
         if session is None:
             return None
         await session.lock.acquire()
-        async with _registry_lock:
-            if _sessions.get(token) is session:
-                session.touched = time.monotonic()
-                return session
+        try:
+            async with _registry_lock:
+                if _sessions.get(token) is session:
+                    session.touched = time.monotonic()
+                    return session
+        except BaseException:
+            session.lock.release()
+            raise
         # A reset replaced this session while we waited; use the replacement.
         session.lock.release()
 
@@ -417,8 +480,17 @@ def _release(session: Session) -> None:
     session.lock.release()
 
 
-def _is_secure(request: Request) -> bool:
-    return request.url.scheme == "https"
+def _session_cookie_header(request: Request, token: str) -> str:
+    cookie = SimpleCookie()
+    cookie[DEMO_COOKIE] = token
+    morsel = cookie[DEMO_COOKIE]
+    morsel["max-age"] = str(_idle_seconds())
+    morsel["path"] = "/"
+    morsel["httponly"] = True
+    morsel["samesite"] = "Lax"
+    if request_is_https(request):
+        morsel["secure"] = True
+    return morsel.OutputString()
 
 
 def _session_response(request: Request, token: str) -> Response:
@@ -430,7 +502,7 @@ def _session_response(request: Request, token: str) -> Response:
         path="/",
         httponly=True,
         samesite="lax",
-        secure=_is_secure(request),
+        secure=request_is_https(request),
     )
     response.headers["cache-control"] = "no-store"
     return response
@@ -446,8 +518,10 @@ async def create_demo_session(request: Request) -> Response:
     if existing is None:
         session = await _new_session()
     else:
-        session = existing
-        _release(existing)
+        try:
+            session = existing
+        finally:
+            _release(existing)
     return _session_response(request, session.token)
 
 
@@ -550,14 +624,21 @@ class DemoScopeMiddleware:
         database_token = set_request_database(session.path)
         user_token = set_request_user(user)
 
+        refreshed_cookie = _session_cookie_header(request, session.token).encode("latin-1")
+
         async def send_private(message):
             if message["type"] == "http.response.start":
                 headers = [
                     (key, value)
                     for key, value in message.get("headers", [])
                     if key.lower() != b"cache-control"
+                    and not (
+                        key.lower() == b"set-cookie"
+                        and value.lower().startswith(DEMO_COOKIE.encode("latin-1") + b"=")
+                    )
                 ]
                 headers.append((b"cache-control", b"no-store"))
+                headers.append((b"set-cookie", refreshed_cookie))
                 message = {**message, "headers": headers}
             await send(message)
 

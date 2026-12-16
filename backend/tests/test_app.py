@@ -1,8 +1,12 @@
+import asyncio
+import logging
 import sqlite3
 
+import pytest
+from litestar.exceptions import HTTPException
 from litestar.testing import TestClient
 
-from haven.app import app
+from haven.app import _cors_origins, app, health
 
 
 def test_startup_creates_schema_and_health_endpoint(tmp_path, monkeypatch):
@@ -144,3 +148,73 @@ def test_openapi_documents_types_security_and_polling(tmp_path, monkeypatch):
         schema["components"]["schemas"]["Plan"]["required"]
     )
     assert "PlanAlert" in schema["components"]["schemas"]
+
+
+def test_health_does_not_create_missing_database_and_reports_uninitialized(tmp_path, monkeypatch):
+    missing = tmp_path / "missing.sqlite3"
+    monkeypatch.setenv("DATABASE_PATH", str(missing))
+    with pytest.raises(HTTPException) as excinfo:
+        asyncio.run(health.fn())
+    assert excinfo.value.status_code == 503
+    assert not missing.exists()
+
+    empty = tmp_path / "empty.sqlite3"
+    empty.write_bytes(b"")
+    monkeypatch.setenv("DATABASE_PATH", str(empty))
+    with pytest.raises(HTTPException) as excinfo:
+        asyncio.run(health.fn())
+    assert excinfo.value.status_code == 503
+    assert empty.stat().st_size == 0
+
+    uninitialized = tmp_path / "uninitialized.sqlite3"
+    with sqlite3.connect(uninitialized) as connection:
+        connection.execute("CREATE TABLE marker (id INTEGER)")
+    monkeypatch.setenv("DATABASE_PATH", str(uninitialized))
+    with pytest.raises(HTTPException) as excinfo:
+        asyncio.run(health.fn())
+    assert excinfo.value.status_code == 503
+
+
+def test_unhandled_errors_are_logged(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "errors.sqlite3"))
+    with TestClient(app=app) as client:
+
+        def unavailable():
+            raise RuntimeError("private database detail")
+
+        monkeypatch.setattr("haven.app.connect", unavailable)
+        with caplog.at_level(logging.ERROR, logger="haven.app"):
+            response = client.get("/health")
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "server_error"
+    assert "private database detail" in caplog.text
+
+
+def test_authenticated_responses_are_not_cacheable(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "cache.sqlite3"))
+    with TestClient(app=app) as client:
+        register = client.post(
+            "/api/auth/register",
+            json={"email": "cache@example.com", "password": "correct-password"},
+        )
+        assert register.status_code == 201
+        login = client.post(
+            "/api/auth/login",
+            json={"email": "cache@example.com", "password": "correct-password"},
+        )
+        assert login.status_code == 200
+        assert login.headers.get("cache-control") == "no-store"
+        token = login.json()["access_token"]
+        me = client.get("/api/me", headers={"Authorization": f"Bearer {token}"})
+        assert me.status_code == 200
+        assert me.headers.get("cache-control") == "no-store"
+
+
+def test_cors_origins_trim_whitespace_and_never_enable_credentials(monkeypatch):
+    monkeypatch.setenv("CORS_ORIGINS", " https://one.example , https://two.example , ")
+    assert _cors_origins() == ["https://one.example", "https://two.example"]
+    monkeypatch.setenv("CORS_ORIGINS", "  ,  ")
+    assert _cors_origins() == []
+    monkeypatch.delenv("CORS_ORIGINS", raising=False)
+    assert _cors_origins() == ["*"]
+    assert app.cors_config.allow_credentials is False

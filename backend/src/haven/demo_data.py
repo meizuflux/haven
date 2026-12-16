@@ -17,7 +17,8 @@ DEMO_ACCOUNTS = (
     ("family@family.com", "family", "family"),
     ("gov@gov.com", "operator", "gov"),
 )
-DEMO_FAMILY_ID = "family_0000"
+DEMO_FAMILY_ID = "demo_family_resident"
+DEMO_FAMILY_OWNER_EMAIL = "family@family.com"
 DEMO_SEED_VERSION = 1
 # Matches WHEELCHAIR_YES in app/src/resident/api.ts so the household app shows the need as confirmed.
 DEMO_FAMILY_ACCESSIBILITY = "Wheelchair-accessible entrance needed"
@@ -27,6 +28,19 @@ DEMO_FAMILY_ACCESSIBILITY = "Wheelchair-accessible entrance needed"
 # therefore fails this household and Haven's personalized plan does not. The wording of the
 # medical note avoids the equipment keywords that the household app reads as powered equipment.
 DEMO_FAMILY_LOCATION = {"latitude": 26.31402411, "longitude": -81.58765271}
+DEMO_FAMILY_PROFILE = {
+    "adults": 2,
+    "children": 1,
+    "needs": {
+        "pets": True,
+        "pet_count": 1,
+        "immediate_medication": True,
+        "medical_notes": "Insulin-dependent diabetes; needs refrigerated insulin.",
+        "accessibility_notes": DEMO_FAMILY_ACCESSIBILITY,
+        "other_special_care": None,
+    },
+    "resources": {"has_car": False},
+}
 
 
 async def seed_demo_data() -> dict[str, str]:
@@ -37,17 +51,20 @@ async def seed_demo_data() -> dict[str, str]:
         Path(str(path) + suffix).unlink(missing_ok=True)
     await initialize_database()
     created = {}
+    owner_ids: dict[str, str] = {}
     async with connect() as connection:
         async with connection:
             for email, role, password in DEMO_ACCOUNTS:
                 password_hash = await asyncio.to_thread(hash_password, password)
+                user_id = "user_" + uuid4().hex
+                owner_ids[email] = user_id
                 await connection.execute(
                     "INSERT INTO users (id, email, password_hash, role, created_at) "
                     "VALUES (?, ?, ?, ?, ?)",
-                    ("user_" + uuid4().hex, email, password_hash, role, timestamp(now())),
+                    (user_id, email, password_hash, role, timestamp(now())),
                 )
                 created[email] = password
-    await _seed_golden_gate_scenario(locations)
+    await _seed_golden_gate_scenario(locations, owner_ids[DEMO_FAMILY_OWNER_EMAIL])
     return created
 
 
@@ -169,7 +186,7 @@ def demo_shelter_snapshots(locations: dict[str, Any]) -> list[dict[str, Any]]:
     return result
 
 
-async def _seed_golden_gate_scenario(locations: dict) -> None:
+async def _seed_golden_gate_scenario(locations: dict, demo_family_owner_id: str) -> None:
     """Populate an empty database using the offline geography fixture."""
     async with connect() as connection:
         await connection.execute("BEGIN IMMEDIATE")
@@ -239,6 +256,23 @@ async def _seed_golden_gate_scenario(locations: dict) -> None:
                     ),
                 )
             await connection.execute(
+                "INSERT INTO families (id, owner_user_id, disaster_id, adults, children, latitude, longitude, "
+                "needs_json, resources_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    DEMO_FAMILY_ID,
+                    demo_family_owner_id,
+                    DEMO_DISASTER_ID,
+                    DEMO_FAMILY_PROFILE["adults"],
+                    DEMO_FAMILY_PROFILE["children"],
+                    DEMO_FAMILY_LOCATION["latitude"],
+                    DEMO_FAMILY_LOCATION["longitude"],
+                    json.dumps(DEMO_FAMILY_PROFILE["needs"]),
+                    json.dumps(DEMO_FAMILY_PROFILE["resources"]),
+                    stamp,
+                    stamp,
+                ),
+            )
+            await connection.execute(
                 "INSERT INTO disaster_updates (id, disaster_id, title, message, severity, published_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (
@@ -274,7 +308,7 @@ async def main() -> None:
     for email, password in (await seed_demo_data()).items():
         print(f"{email}: password: {password}")
     print(
-        f"Golden Gate Estates ready: {len(DEMO_SHELTER_OPERATIONS)} hubs and 1,000 synthetic households. Sign in as family@family.com to set up your household."
+        f"Golden Gate Estates ready: {len(DEMO_SHELTER_OPERATIONS)} hubs, 1,000 synthetic households and the demo resident household. Sign in as family@family.com to view its household."
     )
 
 

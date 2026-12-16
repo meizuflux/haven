@@ -496,7 +496,7 @@ def test_demo_fails_closed_and_never_reads_application_data(client, demo, monkey
     operator = bootstrap(client)
     use(client, operator)
     families = client.get(f"/api/demo/operator/families?disaster_id={DISASTER}&limit=1000").json()
-    assert families["total"] == 1000
+    assert families["total"] == 1001
     assert all(family["id"] != "app_family" for family in families["families"])
 
     # A normal bearer token cannot bootstrap or enter the demo namespace.
@@ -535,3 +535,176 @@ def test_demo_fails_closed_and_never_reads_application_data(client, demo, monkey
         connection.commit()
     monkeypatch.setenv("DEMO_DATABASE_PATH", str(application))
     assert client.post(DEMO_SESSION_PATH, headers=MUTATION).status_code == 404
+
+
+def test_protected_responses_refresh_sliding_cookie(client, monkeypatch):
+    monkeypatch.setenv("DEMO_SESSION_IDLE_SECONDS", "120")
+    token = bootstrap(client)
+    monkeypatch.setenv("DEMO_SESSION_IDLE_SECONDS", "77")
+    use(client, token)
+    response = client.get("/api/demo/operator/disasters")
+    assert response.status_code == 200
+    cookie = response.headers["set-cookie"].lower()
+    assert cookie.startswith(DEMO_COOKIE.lower() + "=" + token.lower())
+    assert "max-age=77" in cookie
+    assert "httponly" in cookie
+    assert "samesite=lax" in cookie
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_acquire_releases_session_lock_when_cancelled_after_lock(tmp_path, monkeypatch):
+    import haven.demo_session as demo_session
+
+    async def exercise():
+        prior_sessions = dict(demo_session._sessions)
+        prior_lock = demo_session._registry_lock
+        demo_session._sessions.clear()
+        session = demo_session.Session(
+            "token",
+            tmp_path / "session.sqlite3",
+            time.monotonic(),
+            time.monotonic(),
+            asyncio.Lock(),
+        )
+        demo_session._sessions.clear()
+        demo_session._sessions["token"] = session
+
+        class Gate:
+            def __init__(self):
+                self.entries = 0
+                self.blocked = asyncio.Event()
+
+            async def __aenter__(self):
+                self.entries += 1
+                if self.entries == 2:
+                    self.blocked.set()
+                    await asyncio.sleep(3600)
+
+            async def __aexit__(self, *args):
+                return False
+
+        gate = Gate()
+        demo_session._registry_lock = gate
+        try:
+            task = asyncio.create_task(demo_session._acquire("token"))
+            await asyncio.wait_for(gate.blocked.wait(), timeout=1)
+            assert session.lock.locked()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not session.lock.locked()
+        finally:
+            demo_session._registry_lock = prior_lock
+            demo_session._sessions.clear()
+            demo_session._sessions.update(prior_sessions)
+
+    asyncio.run(exercise())
+
+
+def test_concurrent_session_creation_respects_capacity_and_snapshots_outside_lock(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    import haven.demo_session as demo_session
+
+    seed = tmp_path / "seed.sqlite3"
+    seed.write_bytes(b"seed")
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setenv("DEMO_SESSION_DIR", str(sessions_dir))
+    monkeypatch.setenv("DEMO_SESSION_MAX", "1")
+
+    async def exercise():
+        from litestar.exceptions import HTTPException
+
+        started = threading.Event()
+        release = threading.Event()
+        prior_sessions = dict(demo_session._sessions)
+        demo_session._sessions.clear()
+
+        async def fake_seed():
+            return seed
+
+        def slow_snapshot(source, destination):
+            started.set()
+            assert release.wait(5)
+            destination.write_bytes(b"snapshot")
+
+        monkeypatch.setattr(demo_session, "_verified_seed", fake_seed)
+        monkeypatch.setattr(demo_session, "_snapshot_seed", slow_snapshot)
+        try:
+            first = asyncio.create_task(demo_session._new_session())
+            deadline = time.monotonic() + 5
+            while not started.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert started.is_set()
+            assert not demo_session._registry_lock.locked()
+            with pytest.raises(HTTPException) as excinfo:
+                await demo_session._new_session()
+            assert excinfo.value.status_code == 503
+            assert excinfo.value.extra.get("code") == "demo_busy"
+            release.set()
+            session = await asyncio.wait_for(first, timeout=5)
+            assert session.token in demo_session._sessions
+        finally:
+            release.set()
+            await cleanup_demo_sessions()
+            demo_session._sessions.clear()
+            demo_session._sessions.update(prior_sessions)
+
+    asyncio.run(exercise())
+
+
+def test_cleanup_detects_pid_reuse_with_recorded_start_time(demo, live_process):
+    seed, _ = demo
+    root = seed.parent / "sessions"
+    root.mkdir(parents=True, exist_ok=True)
+    assert _process_start_time(os.getpid()) is not None
+    current_start = _process_start_time(live_process)
+    assert current_start is not None
+    live_copy = haven_instance(root, live_process, "live", current_start)
+    reused_copy = haven_instance(root, live_process, "reused", current_start + 999)
+    asyncio.run(cleanup_demo_sessions())
+    assert live_copy.exists()
+    assert not reused_copy.exists()
+
+
+def test_cookie_secure_only_from_trusted_proxy_https_scheme(client, monkeypatch):
+    monkeypatch.delenv("TRUSTED_PROXIES", raising=False)
+    client.cookies.clear()
+    untrusted = client.post(
+        DEMO_SESSION_PATH,
+        headers={**MUTATION, "X-Forwarded-Proto": "https"},
+    )
+    assert untrusted.status_code == 204
+    assert "; secure" not in untrusted.headers["set-cookie"].lower()
+    monkeypatch.setenv("TRUSTED_PROXIES", "*")
+    trusted = client.post(
+        DEMO_SESSION_PATH,
+        headers={**MUTATION, "X-Forwarded-Proto": "https"},
+    )
+    assert trusted.status_code == 204
+    assert "; secure" in trusted.headers["set-cookie"].lower()
+
+
+def test_demo_resident_cannot_create_another_family_profile(client):
+    token = bootstrap(client)
+    use(client, token)
+    response = client.post(
+        "/api/demo/resident/families",
+        headers=MUTATION,
+        json={
+            "disaster_id": DISASTER,
+            "adults": 1,
+            "children": 0,
+            "location": {"latitude": 26.3, "longitude": -81.5},
+            "needs": {},
+            "resources": {"has_car": False},
+        },
+    )
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "forbidden"
+    families = client.get(
+        f"/api/demo/operator/families?disaster_id={DISASTER}&limit=1000"
+    ).json()
+    assert families["total"] == 1001

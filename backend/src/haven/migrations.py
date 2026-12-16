@@ -50,6 +50,15 @@ CREATE TABLE IF NOT EXISTS activity (
 CREATE INDEX IF NOT EXISTS activity_disaster_created_idx
     ON activity(disaster_id, created_at DESC, id DESC);
 
+CREATE TABLE IF NOT EXISTS disaster_updates (
+    id TEXT PRIMARY KEY,
+    disaster_id TEXT NOT NULL REFERENCES disasters(id),
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    published_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS broadcast_targets (
     update_id TEXT PRIMARY KEY REFERENCES disaster_updates(id) ON DELETE CASCADE,
     target_json TEXT NOT NULL

@@ -2,8 +2,11 @@
 
 import asyncio
 import hashlib
+import ipaddress
+import os
 import re
 import secrets
+import threading
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -21,12 +24,15 @@ from litestar.middleware import AbstractAuthenticationMiddleware, Authentication
 from litestar.params import JSONBody
 
 from haven.db import connect
+from haven.demo_scope import DEMO_RESIDENT_USER_ID
 from haven.openapi import BEARER, Registration, Session, User, errors
 
 SESSION_LIFETIME = timedelta(hours=24)
 LOGIN_WINDOW = timedelta(minutes=15)
 LOGIN_ACCOUNT_LIMIT = 5
 LOGIN_IP_LIMIT = 50
+REGISTER_WINDOW = LOGIN_WINDOW
+REGISTER_IP_LIMIT = 10
 _EMAIL = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
 
@@ -82,8 +88,86 @@ def operator_guard(connection: ASGIConnection, _: BaseRouteHandler) -> None:
 
 
 def family_account_guard(connection: ASGIConnection, _: BaseRouteHandler) -> None:
-    if get_authenticated_user(connection).role != "family":
+    user = get_authenticated_user(connection)
+    if user.role != "family":
         raise PermissionDeniedException("Only family accounts can create their own family profile.")
+    if user.id == DEMO_RESIDENT_USER_ID:
+        raise PermissionDeniedException(
+            "The anonymous demo resident already has a household profile and cannot create another."
+        )
+
+
+def _trusted_proxy_entries() -> tuple[str, ...]:
+    raw = os.environ.get("TRUSTED_PROXIES", "")
+    return tuple(entry.strip() for entry in raw.split(",") if entry.strip())
+
+
+def _is_trusted_proxy(address: str) -> bool:
+    entries = _trusted_proxy_entries()
+    if not entries:
+        return False
+    candidate = address.strip().strip('"')
+    try:
+        ip = ipaddress.ip_address(candidate)
+    except ValueError:
+        ip = None
+    for entry in entries:
+        if entry == "*":
+            return True
+        if ip is not None:
+            try:
+                if "/" in entry:
+                    if ip in ipaddress.ip_network(entry, strict=False):
+                        return True
+                elif ip == ipaddress.ip_address(entry):
+                    return True
+            except ValueError:
+                pass
+        if candidate.lower() == entry.lower():
+            return True
+    return False
+
+
+def _peer_host(request: Request) -> str:
+    client = request.client
+    return client.host if client is not None else "unknown"
+
+
+def client_address(request: Request) -> str:
+    """Client address, honoring X-Forwarded-For only from configured trusted proxies."""
+    peer = _peer_host(request)
+    if not _is_trusted_proxy(peer):
+        return peer
+    forwarded = request.headers.get("x-forwarded-for", "")
+    candidates = [
+        candidate.strip().strip('"') for candidate in forwarded.split(",") if candidate.strip()
+    ]
+    if candidates:
+        for candidate in reversed(candidates):
+            if not _is_trusted_proxy(candidate):
+                return candidate
+        return candidates[0]
+    real_ip = request.headers.get("x-real-ip", "").strip()
+    return real_ip or peer
+
+
+def request_is_https(request: Request) -> bool:
+    """Whether the browser used HTTPS, including a trusted proxy's forwarded scheme."""
+    if request.url.scheme == "https":
+        return True
+    if not _is_trusted_proxy(_peer_host(request)):
+        return False
+    forwarded_proto = request.headers.get("x-forwarded-proto", "")
+    if forwarded_proto:
+        return forwarded_proto.split(",")[0].strip().lower() == "https"
+    forwarded = request.headers.get("forwarded", "")
+    if forwarded:
+        first = forwarded.split(",")[0]
+        for part in first.split(";"):
+            key, _, value = part.strip().partition("=")
+            if key.lower() == "proto":
+                return value.strip().strip('"').lower() == "https"
+    return False
 
 
 def now() -> datetime:
@@ -106,17 +190,26 @@ def normalize_email(email: str) -> str:
 
 
 _PASSWORD_HASHER = PasswordHasher(type=Type.ID)
+try:
+    _PASSWORD_HASH_CONCURRENCY = max(
+        1, min(int(os.environ.get("PASSWORD_HASH_CONCURRENCY", "4")), 64)
+    )
+except ValueError:
+    _PASSWORD_HASH_CONCURRENCY = 4
+_PASSWORD_HASH_SLOTS = threading.BoundedSemaphore(_PASSWORD_HASH_CONCURRENCY)
 
 
 def hash_password(password: str) -> str:
-    return _PASSWORD_HASHER.hash(password)
+    with _PASSWORD_HASH_SLOTS:
+        return _PASSWORD_HASHER.hash(password)
 
 
 def verify_password(password: str, encoded: str) -> bool:
     if not encoded.startswith("$argon2id$"):
         return False
     try:
-        return _PASSWORD_HASHER.verify(encoded, password)
+        with _PASSWORD_HASH_SLOTS:
+            return _PASSWORD_HASHER.verify(encoded, password)
     except InvalidHashError, VerificationError:
         return False
 
@@ -196,7 +289,29 @@ class DatabaseTokenAuthMiddleware(AbstractAuthenticationMiddleware):
 
 
 async def check_login_limit(connection: apsw.AsyncConnection, email: str, client: str) -> None:
-    """Count attempts atomically across workers, by account and client address."""
+    """Reject a login when the account or client failure count reached its limit."""
+    current = now()
+    cutoff = timestamp(current - LOGIN_WINDOW)
+    keys = ["email:" + token_hash(email), "ip:" + token_hash(client)]
+    for key, limit in zip(keys, (LOGIN_ACCOUNT_LIMIT, LOGIN_IP_LIMIT)):
+        row = await (
+            await connection.execute(
+                "SELECT attempts FROM login_attempts WHERE key = ? AND window_start > ?",
+                (key, cutoff),
+            )
+        ).fetchone()
+        if row and row[0] >= limit:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many login attempts. Try again later.",
+                extra={"code": "rate_limited"},
+            )
+
+
+async def record_login_failure(
+    connection: apsw.AsyncConnection, email: str, client: str
+) -> None:
+    """Count only failed login attempts, atomically across workers."""
     current = now()
     keys = ["email:" + token_hash(email), "ip:" + token_hash(client)]
     await connection.execute("BEGIN IMMEDIATE")
@@ -205,23 +320,6 @@ async def check_login_limit(connection: apsw.AsyncConnection, email: str, client
             "DELETE FROM login_attempts WHERE window_start <= ?",
             (timestamp(current - LOGIN_WINDOW),),
         )
-        rows = [
-            await (
-                await connection.execute(
-                    "SELECT attempts FROM login_attempts WHERE key = ?", (key,)
-                )
-            ).fetchone()
-            for key in keys
-        ]
-        if any(
-            row and row[0] >= limit
-            for row, limit in zip(rows, (LOGIN_ACCOUNT_LIMIT, LOGIN_IP_LIMIT))
-        ):
-            raise HTTPException(
-                status_code=429,
-                detail="Too many login attempts. Try again later.",
-                extra={"code": "rate_limited"},
-            )
         for key in keys:
             await connection.execute(
                 "INSERT INTO login_attempts (key, window_start, attempts) VALUES (?, ?, 1) "
@@ -234,14 +332,61 @@ async def check_login_limit(connection: apsw.AsyncConnection, email: str, client
         raise
 
 
+async def consume_registration_limit(
+    connection: apsw.AsyncConnection, client: str
+) -> None:
+    """Limit account creation attempts per client address across workers."""
+    current = now()
+    key = "register:ip:" + token_hash(client)
+    await connection.execute("BEGIN IMMEDIATE")
+    try:
+        await connection.execute(
+            "DELETE FROM login_attempts WHERE key LIKE 'register:%' AND window_start <= ?",
+            (timestamp(current - REGISTER_WINDOW),),
+        )
+        row = await (
+            await connection.execute(
+                "SELECT attempts FROM login_attempts WHERE key = ? AND window_start > ?",
+                (key, timestamp(current - REGISTER_WINDOW)),
+            )
+        ).fetchone()
+        if row and row[0] >= REGISTER_IP_LIMIT:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many registration attempts. Try again later.",
+                extra={"code": "rate_limited"},
+            )
+        await connection.execute(
+            "INSERT INTO login_attempts (key, window_start, attempts) VALUES (?, ?, 1) "
+            "ON CONFLICT(key) DO UPDATE SET attempts = attempts + 1",
+            (key, timestamp(current)),
+        )
+        await connection.execute("COMMIT")
+    except BaseException:
+        await connection.execute("ROLLBACK")
+        raise
+
+
 @post(
     "/register",
-    responses=errors(400, 409, 500),
+    responses=errors(400, 409, 429, 500),
     description="Register a family account. Passwords must be at least 8 characters and at most 1024 UTF-8 bytes.",
 )
-async def register(data: JSONBody[Credentials]) -> Registration:
+async def register(data: JSONBody[Credentials], request: Request) -> Registration:
     email = normalize_email(data.email)
     require_password(data.password, registration=True)
+    client = client_address(request)
+    async with connect() as connection:
+        await consume_registration_limit(connection, client)
+        existing = await (
+            await connection.execute("SELECT 1 FROM users WHERE email = ?", (email,))
+        ).fetchone()
+    if existing is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="An account with this email already exists.",
+            extra={"code": "email_in_use"},
+        )
     user_id = "user_" + uuid4().hex
     password_hash = await asyncio.to_thread(hash_password, data.password)
     try:
@@ -268,7 +413,7 @@ async def register(data: JSONBody[Credentials]) -> Registration:
 async def login(data: JSONBody[Credentials], request: Request) -> Session:
     email = normalize_email(data.email)
     require_password(data.password)
-    client = request.client.host if request.client else "unknown"
+    client = client_address(request)
     async with connect() as connection:
         await check_login_limit(connection, email, client)
         user = await (
@@ -280,6 +425,7 @@ async def login(data: JSONBody[Credentials], request: Request) -> Session:
             verify_password, data.password, user[2] if user else _DUMMY_HASH
         )
         if not user or not valid:
+            await record_login_failure(connection, email, client)
             raise HTTPException(
                 status_code=401,
                 detail="Invalid email or password.",

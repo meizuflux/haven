@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sqlite3
 from datetime import UTC, datetime
 
@@ -54,7 +55,7 @@ def test_public_demo_reads_are_scoped_and_anonymous(tmp_path, monkeypatch):
     with TestClient(app=app) as client:
         families = client.get(f"/api/demo/disasters/{DEMO_DISASTER}/families?limit=1")
         assert families.status_code == 200
-        assert families.json()["total"] == 1000
+        assert families.json()["total"] == 1001
 
         family = client.get("/api/demo/families/family_0062")
         assert family.status_code == 200
@@ -66,7 +67,7 @@ def test_public_demo_reads_are_scoped_and_anonymous(tmp_path, monkeypatch):
 
         plans = client.get(f"/api/demo/disasters/{DEMO_DISASTER}/plans?limit=1")
         assert plans.status_code == 200
-        assert plans.json()["total"] == 1000
+        assert plans.json()["total"] == 1001
 
         for path in (
             "/api/demo/disasters",
@@ -182,7 +183,7 @@ def test_demo_reads_exclude_same_disaster_records_from_the_application_database(
             ).json(),
             "updates": client.get(f"/api/demo/disasters/{DEMO_DISASTER}/updates").json(),
         }
-        assert baseline["families"]["total"] == 1000
+        assert baseline["families"]["total"] == 1001
 
         add_introduced_records(application)
 
@@ -207,20 +208,20 @@ def test_demo_reads_exclude_same_disaster_records_from_the_application_database(
             else:
                 assert after[key] == baseline[key]
         assert client.get("/api/demo/families/introduced_family").status_code == 404
-        assert after["preview"]["personalized"]["households"] == 1000
-        assert after["preview"]["naive"]["households"] == 1000
+        assert after["preview"]["personalized"]["households"] == 1001
+        assert after["preview"]["naive"]["households"] == 1001
         # Structured needs add capability mismatches to the nearest-shelter
         # baseline, while the personalized plan still reports the real pet
         # shortage instead of hiding it behind a lower inventory.
-        assert after["preview"]["naive"]["unmet_households"] == 535
+        assert after["preview"]["naive"]["unmet_households"] == 536
         personalized = after["preview"]["personalized"]
-        assert personalized["resource_deficits"]["pet_spaces"] == 154
+        assert personalized["resource_deficits"]["pet_spaces"] == 155
         assert personalized["placement_outcomes"] == {
             "confirmed": 534,
             "provisional": 241,
-            "requires_intervention": 225,
+            "requires_intervention": 226,
         }
-        assert personalized["placement_reasons"]["pet_spaces_shortage"] == 225
+        assert personalized["placement_reasons"]["pet_spaces_shortage"] == 226
         assert personalized["placement_reasons"]["pickup_pending"] == 304
         assert all(
             entry.get("family_id") != "introduced_family" for entry in after["alerts"]["alerts"]
@@ -239,3 +240,53 @@ def test_demo_reads_exclude_same_disaster_records_from_the_application_database(
         )
         assert response.status_code == 200
         assert [family["id"] for family in response.json()["families"]] == ["introduced_family"]
+
+
+def test_public_demo_reads_fail_closed_when_seed_aliases_application_database(tmp_path, monkeypatch):
+    from haven.db import demo_database_path
+
+    demo = tmp_path / "demo.sqlite3"
+    seed_demo(demo, monkeypatch)
+    application = tmp_path / "app.sqlite3"
+    monkeypatch.setenv("DATABASE_PATH", str(application))
+
+    symlink = tmp_path / "aliased-demo.sqlite3"
+    symlink.symlink_to(demo)
+    hardlink = tmp_path / "hardlinked-demo.sqlite3"
+    os.link(demo, hardlink)
+    resolved_alias = str(tmp_path / "nested" / ".." / demo.name)
+    for candidate in (str(demo), str(symlink), str(hardlink), resolved_alias):
+        monkeypatch.setenv("DATABASE_PATH", str(demo))
+        monkeypatch.setenv("DEMO_DATABASE_PATH", candidate)
+        assert demo_database_path() is None
+        with TestClient(app=app) as client:
+            response = client.get("/api/demo/disasters")
+            assert response.status_code == 404
+            assert response.json()["error"]["code"] == "demo_not_configured"
+            assert client.post(
+                "/api/demo/session",
+                headers={"X-Haven-Demo": "1"},
+            ).status_code == 404
+
+    monkeypatch.setenv("DATABASE_PATH", str(application))
+    monkeypatch.setenv("DEMO_DATABASE_PATH", str(symlink))
+    assert demo_database_path() is not None
+    with TestClient(app=app) as client:
+        assert client.get("/api/demo/disasters").status_code == 200
+
+
+def test_public_demo_disasters_only_lists_golden_gate_hurricane(tmp_path, monkeypatch):
+    demo = tmp_path / "demo.sqlite3"
+    seed_demo(demo, monkeypatch)
+    with sqlite3.connect(demo) as connection:
+        connection.execute(
+            "INSERT INTO disasters (id, type, name, status, affected_area, updated_at) "
+            "VALUES ('another_disaster', 'flood', 'Other', 'active', 'Elsewhere', ?)",
+            (timestamp(datetime.now(UTC)),),
+        )
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "app.sqlite3"))
+    monkeypatch.setenv("DEMO_DATABASE_PATH", str(demo))
+    with TestClient(app=app) as client:
+        response = client.get("/api/demo/disasters")
+        assert response.status_code == 200
+        assert [disaster["id"] for disaster in response.json()["disasters"]] == [DEMO_DISASTER]

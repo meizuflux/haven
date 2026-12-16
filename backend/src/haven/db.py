@@ -22,17 +22,49 @@ def reset_request_database(token) -> None:
     _request_database.reset(token)
 
 
+def application_database_path() -> Path:
+    """The configured application database, ignoring any request-local demo binding."""
+    return Path(os.environ.get("DATABASE_PATH", "disaster_response.sqlite3")).expanduser()
+
+
 def database_path() -> Path:
     """The database for the current request, or the application database."""
-    return _request_database.get() or Path(
-        os.environ.get("DATABASE_PATH", "disaster_response.sqlite3")
-    )
+    return _request_database.get() or application_database_path()
+
+
+def paths_alias(first: Path, second: Path) -> bool:
+    """Whether two paths can refer to the same file (resolved path, samefile, or inode)."""
+    try:
+        resolved_first = first.expanduser().resolve(strict=False)
+        resolved_second = second.expanduser().resolve(strict=False)
+    except (OSError, RuntimeError):
+        resolved_first = resolved_second = None
+    if resolved_first is not None and resolved_first == resolved_second:
+        return True
+    try:
+        if os.path.samefile(first, second):
+            return True
+    except OSError:
+        pass
+    try:
+        first_stat = first.stat()
+        second_stat = second.stat()
+    except OSError:
+        return False
+    return (first_stat.st_dev, first_stat.st_ino) == (second_stat.st_dev, second_stat.st_ino)
 
 
 def demo_database_path() -> Path | None:
     """The isolated disposable demo database, or None when demo reads are not configured."""
     value = os.environ.get("DEMO_DATABASE_PATH", "").strip()
-    return Path(value) if value else None
+    if not value:
+        return None
+    candidate = Path(value).expanduser()
+    if paths_alias(candidate, application_database_path()):
+        # The public demo and protected demo sessions must never expose or mutate the
+        # application database, even through a symlink or hardlink alias.
+        return None
+    return candidate
 
 
 @asynccontextmanager
@@ -60,5 +92,11 @@ async def initialize_schema() -> None:
     """Create tables declared in the base schema without application reconciliation."""
     schema = await asyncio.to_thread(SCHEMA.read_text, encoding="utf-8")
     async with connect() as connection:
-        async for _ in await connection.execute(schema):
-            pass
+        await connection.execute("BEGIN IMMEDIATE")
+        try:
+            async for _ in await connection.execute(schema):
+                pass
+            await connection.execute("COMMIT")
+        except BaseException:
+            await connection.execute("ROLLBACK")
+            raise

@@ -45,6 +45,23 @@ from haven.rows import (
 )
 
 SCENARIOS = ("base", "capacity_shortage", "medical_outage", "shelter_closed", "no_open")
+DEFAULT_SEEDS = "42,7,97"
+DEFAULT_SCENARIOS = "base,capacity_shortage,medical_outage,shelter_closed"
+
+
+def canonical_sha256(value: Any) -> str:
+    """Stable hash used to bind analysis inputs and baseline evidence."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def case_input_sha256(
+    families: list[dict[str, Any]],
+    shelters: list[dict[str, Any]],
+    previous: dict[str, str | None],
+) -> str:
+    return canonical_sha256(
+        {"families": families, "shelters": shelters, "previous": previous}
+    )
 
 
 def demo_inputs(seed: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -433,10 +450,18 @@ def render_report(report):
         case for case in report["cases"] if case.get("baseline") and case["profile"] == focus
     ]
     if baseline_cases:
+        revision = report.get("baseline_revision") or "unknown"
         lines += [
             "",
-            "## Original revision 33bca099 versus revised policy (same structured inputs)",
+            f"## Original revision {revision} versus revised policy (same structured inputs)",
             "",
+        ]
+        if report.get("baseline_allocator_sha256"):
+            lines += [
+                f"Original allocator sha256 `{report['baseline_allocator_sha256']}`.",
+                "",
+            ]
+        lines += [
             "| Scenario | Seed | Original unmet/unassigned/overflow | Revised unmet/unassigned/overflow | Original deficits | Revised deficits | Original mean/p95 km | Revised mean/p95 km |",
             "| --- | ---: | --- | --- | --- | --- | --- | --- |",
         ]
@@ -518,14 +543,32 @@ def render_report(report):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--database", type=Path, help="Existing SQLite database, opened read-only")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--database", type=Path, help="Existing SQLite database, opened read-only"
+    )
+    source.add_argument(
+        "--fixture",
+        type=Path,
+        help="JSON cases with explicit families, shelters and prior assignments",
+    )
     parser.add_argument("--disaster-id", default=DEMO_DISASTER_ID)
     parser.add_argument(
-        "--seeds", default="42,7,97", help="Comma-separated synthetic household seeds"
+        "--seeds",
+        default=None,
+        help=(
+            "Comma-separated synthetic household seeds (default: 42,7,97; "
+            "with --fixture: all fixture cases)"
+        ),
     )
     parser.add_argument("--profiles", default=",".join(PRIORITY_PROFILES))
     parser.add_argument(
-        "--scenarios", default="base,capacity_shortage,medical_outage,shelter_closed"
+        "--scenarios",
+        default=None,
+        help=(
+            "Comma-separated scenarios (default: "
+            f"{DEFAULT_SCENARIOS}; with --fixture: all fixture cases)"
+        ),
     )
     parser.add_argument(
         "--seconds", type=float, default=DEFAULT_SOLVE_SECONDS, help="Search seconds per case"
@@ -541,34 +584,89 @@ def main(argv=None):
         help="Prefer retention after requirements and capacity in every case",
     )
     parser.add_argument(
-        "--fixture",
-        type=Path,
-        help="JSON cases with explicit families, shelters and prior assignments",
-    )
-    parser.add_argument(
         "--baseline",
         type=Path,
         help="Baseline results JSON from analysis/baseline_replay.py to compare",
     )
     parser.add_argument("--output", type=Path, default=Path(".runtime/allocation-analysis/latest"))
     args = parser.parse_args(argv)
-    profiles, scenarios = args.profiles.split(","), args.scenarios.split(",")
-    if any(profile not in PRIORITY_PROFILES for profile in profiles):
+    profiles = [profile.strip() for profile in args.profiles.split(",") if profile.strip()]
+    if not profiles or any(profile not in PRIORITY_PROFILES for profile in profiles):
         parser.error(f"Profiles must be chosen from {', '.join(PRIORITY_PROFILES)}")
-    if any(scenario not in SCENARIOS for scenario in scenarios):
-        parser.error(f"Scenarios must be chosen from {', '.join(SCENARIOS)}")
     if not math.isfinite(args.seconds) or args.seconds < 0:
         parser.error("--seconds must be finite and nonnegative")
-    try:
-        seeds = [int(value) for value in args.seeds.split(",")]
-    except ValueError:
-        parser.error("--seeds must contain integers")
+
+    def parse_seeds(raw: str) -> list[int]:
+        parts = [value.strip() for value in raw.split(",")]
+        if not parts or any(not value for value in parts):
+            parser.error("--seeds must contain integers")
+        try:
+            return [int(value) for value in parts]
+        except ValueError:
+            parser.error("--seeds must contain integers")
+
     fixture_hash = None
-    if args.fixture:
-        payload = json.loads(args.fixture.read_text())
+    cases_hash = None
+    report_input = "synthetic demo fixture"
+    inputs: list[tuple[Any, str, Any, Any, Any]] | None
+    database_scenarios: list[str] = []
+    if args.database:
+        if args.seeds is not None:
+            parser.error("--seeds cannot be used with --database")
+        database_scenarios = [
+            scenario.strip()
+            for scenario in (args.scenarios or DEFAULT_SCENARIOS).split(",")
+            if scenario.strip()
+        ]
+        if not database_scenarios or any(
+            scenario not in SCENARIOS for scenario in database_scenarios
+        ):
+            parser.error(f"Scenarios must be chosen from {', '.join(SCENARIOS)}")
+        inputs = None
+        report_input = str(args.database.resolve())
+    elif args.fixture:
+        raw_fixture = args.fixture.read_bytes()
+        fixture_hash = hashlib.sha256(raw_fixture).hexdigest()
+        try:
+            payload = json.loads(raw_fixture)
+        except ValueError:
+            parser.error("--fixture must contain valid JSON")
         fixture_cases = payload.get("cases") if isinstance(payload, dict) else payload
         if not isinstance(fixture_cases, list) or not fixture_cases:
             parser.error("--fixture must contain a non-empty list of cases")
+        for case in fixture_cases:
+            if (
+                not isinstance(case, dict)
+                or not {"seed", "scenario", "families", "shelters"} <= set(case)
+            ):
+                parser.error(
+                    "--fixture cases need seed, scenario, families and shelters fields"
+                )
+        cases_hash = canonical_sha256(fixture_cases)
+        if (
+            isinstance(payload, dict)
+            and "cases_sha256" in payload
+            and payload["cases_sha256"] != cases_hash
+        ):
+            parser.error("--fixture cases_sha256 does not match its cases")
+        seed_filter = set(parse_seeds(args.seeds)) if args.seeds is not None else None
+        scenario_filter = None
+        if args.scenarios is not None:
+            scenario_filter = [
+                scenario.strip()
+                for scenario in args.scenarios.split(",")
+                if scenario.strip()
+            ]
+            if not scenario_filter:
+                parser.error("--scenarios must contain scenario names")
+        selected_cases = [
+            case
+            for case in fixture_cases
+            if (seed_filter is None or case["seed"] in seed_filter)
+            and (scenario_filter is None or case["scenario"] in scenario_filter)
+        ]
+        if not selected_cases:
+            parser.error("No fixture cases match the requested --seeds/--scenarios")
         inputs = [
             (
                 case["seed"],
@@ -577,12 +675,20 @@ def main(argv=None):
                 case["shelters"],
                 case.get("previous") or {},
             )
-            for case in fixture_cases
+            for case in selected_cases
         ]
-        fixture_hash = hashlib.sha256(args.fixture.read_bytes()).hexdigest()
-    elif args.database:
-        inputs = None
+        report_input = f"structured fixture {args.fixture.resolve()}"
     else:
+        seeds = parse_seeds(args.seeds if args.seeds is not None else DEFAULT_SEEDS)
+        scenarios = [
+            scenario.strip()
+            for scenario in (
+                args.scenarios if args.scenarios is not None else DEFAULT_SCENARIOS
+            ).split(",")
+            if scenario.strip()
+        ]
+        if not scenarios or any(scenario not in SCENARIOS for scenario in scenarios):
+            parser.error(f"Scenarios must be chosen from {', '.join(SCENARIOS)}")
         inputs = [
             (
                 seed,
@@ -597,17 +703,12 @@ def main(argv=None):
             for scenario in scenarios
         ]
     report = {
-        "input": (
-            str(args.database.resolve())
-            if args.database
-            else f"structured fixture {args.fixture.resolve()}"
-            if args.fixture
-            else "synthetic demo fixture"
-        ),
+        "input": report_input,
         "created_at": datetime.now(UTC).isoformat(),
         "seconds_per_case": args.seconds,
         "stable": args.stable,
         "fixture_sha256": fixture_hash,
+        "cases_sha256": cases_hash,
         "allocator_sha256": hashlib.sha256(
             Path(__file__).with_name("allocation_policy.py").read_bytes()
         ).hexdigest(),
@@ -618,10 +719,8 @@ def main(argv=None):
     }
     all_rows = []
     if inputs is None:
-        seed, families, shelters, previous = (
-            "database",
-            *database_inputs(args.database, args.disaster_id),
-        )
+        seed = "database"
+        families, shelters, previous = database_inputs(args.database, args.disaster_id)
         if not families:
             parser.error("No households were found; refusing to report an empty run as success")
         by_id = {site["id"]: site for site in shelters}
@@ -639,6 +738,40 @@ def main(argv=None):
         all_rows.extend(
             {"seed": seed, "scenario": "stored", "profile": "stored", **row} for row in rows
         )
+        for scenario in database_scenarios:
+            stress_shelters = scenario_shelters(shelters, scenario)
+            for profile in profiles:
+                start = time.monotonic()
+                evidence, rows = run_case(
+                    families,
+                    stress_shelters,
+                    previous,
+                    profile,
+                    args.seconds,
+                    repeat=args.repeat and scenario == "base",
+                    stable=args.stable,
+                )
+                case = {
+                    "seed": seed,
+                    "scenario": scenario,
+                    "profile": profile,
+                    **evidence,
+                    "input_sha256": case_input_sha256(families, stress_shelters, previous),
+                }
+                report["cases"].append(case)
+                all_rows.extend(
+                    {"seed": seed, "scenario": scenario, "profile": profile, **row}
+                    for row in rows
+                )
+                m = evidence["metrics"]
+                print(
+                    f"{seed}/{scenario}/{profile}: unassigned={m['unassigned_households']} "
+                    f"unmet={m['unmet_households']} overflow={m['physical_overflow_people']} "
+                    f"deficits={_deficits(m)} "
+                    f"outcomes={m['placement_outcomes']} "
+                    f"status={evidence['search']['status']} seconds={time.monotonic() - start:.2f}",
+                    flush=True,
+                )
         inputs = []
     for seed, scenario, families, shelters, previous in inputs:
         if not families:
@@ -659,16 +792,7 @@ def main(argv=None):
                 "scenario": scenario,
                 "profile": profile,
                 **evidence,
-                "input_sha256": hashlib.sha256(
-                    json.dumps(
-                        {
-                            "families": families,
-                            "shelters": shelters,
-                            "previous": previous,
-                        },
-                        sort_keys=True,
-                    ).encode()
-                ).hexdigest(),
+                "input_sha256": case_input_sha256(families, shelters, previous),
             }
             report["cases"].append(case)
             all_rows.extend(
@@ -684,18 +808,52 @@ def main(argv=None):
                 flush=True,
             )
     if args.baseline:
-        payload = json.loads(args.baseline.read_text())
-        baseline_cases = payload.get("cases") if isinstance(payload, dict) else payload
-        by_key = {
-            (case["seed"], case["scenario"], case["profile"]): case for case in baseline_cases or []
-        }
+        try:
+            payload = json.loads(args.baseline.read_text())
+        except (OSError, ValueError):
+            parser.error("--baseline must be readable baseline results JSON")
+        baseline_cases = payload.get("cases") if isinstance(payload, dict) else None
+        if not isinstance(baseline_cases, list) or not baseline_cases:
+            parser.error("--baseline must contain a non-empty list of cases")
+        if args.fixture:
+            if not isinstance(payload, dict) or payload.get("fixture_sha256") != fixture_hash:
+                parser.error("--baseline fixture_sha256 does not match --fixture")
+            if payload.get("cases_sha256") != cases_hash:
+                parser.error("--baseline cases_sha256 does not match --fixture")
+        elif isinstance(payload, dict) and payload.get("fixture_sha256") is not None:
+            parser.error("--baseline was measured on a fixture, not synthetic/database inputs")
+        by_key = {}
+        for case in baseline_cases:
+            if not isinstance(case, dict):
+                parser.error("--baseline cases must be objects")
+            key = (case.get("seed"), case.get("scenario"), case.get("profile"))
+            if None in key:
+                parser.error("--baseline cases need seed, scenario and profile")
+            by_key[key] = case
         matched = 0
         for case in report["cases"]:
             before = by_key.get((case["seed"], case["scenario"], case["profile"]))
-            if before is not None:
-                case["baseline"] = before
-                matched += 1
+            if before is None:
+                continue
+            baseline_input = before.get("input_sha256")
+            if not baseline_input:
+                parser.error(
+                    "--baseline cases must record input_sha256; regenerate with baseline_replay.py"
+                )
+            if baseline_input != case.get("input_sha256"):
+                parser.error(
+                    "--baseline input_sha256 does not match this case's inputs "
+                    f"({case['seed']}/{case['scenario']}/{case['profile']})"
+                )
+            case["baseline"] = before
+            matched += 1
+        if matched == 0:
+            parser.error("--baseline has no cases matching this run")
         report["baseline_input"] = str(args.baseline.resolve())
+        report["baseline_revision"] = payload.get("revision") if isinstance(payload, dict) else None
+        report["baseline_allocator_sha256"] = (
+            payload.get("allocator_sha256") if isinstance(payload, dict) else None
+        )
         report["baseline_matched_cases"] = matched
     report["recommendation"] = recommend(report["cases"])
     args.output.mkdir(parents=True, exist_ok=True)
@@ -714,7 +872,6 @@ def main(argv=None):
             and any(site["status"] in {"open", "full"} for site in case["metrics"]["shelters"])
         )
         for case in report["cases"]
-        if case["profile"] != "stored"
     )
     return int(failed)
 

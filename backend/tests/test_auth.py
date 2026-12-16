@@ -101,3 +101,109 @@ def test_only_current_session_is_revoked(client):
         == 204
     )
     assert client.get("/api/me", headers={"Authorization": f"Bearer {second}"}).status_code == 200
+
+
+def test_successful_logins_do_not_count_and_clear_account_failures(client):
+    assert register(client).status_code == 201
+    from haven.auth import token_hash
+
+    account_key = "email:" + token_hash("family@example.com")
+    for _ in range(7):
+        assert login(client).status_code == 200
+    with closing(connect()) as connection:
+        assert (
+            connection.execute(
+                "SELECT count(*) FROM login_attempts "
+                "WHERE key LIKE 'email:%' OR key LIKE 'ip:%'"
+            ).fetchone()[0]
+            == 0
+        )
+
+    for _ in range(4):
+        assert login(client, password="wrong-password").status_code == 401
+    assert login(client).status_code == 200
+    with closing(connect()) as connection:
+        assert (
+            connection.execute(
+                "SELECT attempts FROM login_attempts WHERE key = ?", (account_key,)
+            ).fetchone()
+            is None
+        )
+    for _ in range(4):
+        assert login(client, password="wrong-password").status_code == 401
+    assert login(client).status_code == 200
+
+
+def test_client_ip_only_trusts_configured_proxy_headers(client, monkeypatch):
+    monkeypatch.setattr("haven.auth.LOGIN_IP_LIMIT", 5)
+    monkeypatch.delenv("TRUSTED_PROXIES", raising=False)
+    for index in range(5):
+        response = client.post(
+            "/api/auth/login",
+            headers={"X-Forwarded-For": f"198.51.100.{index + 1}"},
+            json={"email": f"spoof-{index}@example.com", "password": "wrong-password"},
+        )
+        assert response.status_code == 401
+    response = client.post(
+        "/api/auth/login",
+        headers={"X-Forwarded-For": "198.51.100.99"},
+        json={"email": "spoof-final@example.com", "password": "wrong-password"},
+    )
+    assert response.status_code == 429
+    assert response.json()["error"]["code"] == "rate_limited"
+
+    monkeypatch.setenv("TRUSTED_PROXIES", "*")
+    response = client.post(
+        "/api/auth/login",
+        headers={"X-Forwarded-For": "203.0.113.10"},
+        json={"email": "trusted@example.com", "password": "wrong-password"},
+    )
+    assert response.status_code == 401
+    for _ in range(5):
+        response = client.post(
+            "/api/auth/login",
+            headers={"X-Forwarded-For": "203.0.113.10"},
+            json={"email": "another-trusted@example.com", "password": "wrong-password"},
+        )
+    assert response.status_code == 429
+
+
+def test_registration_is_rate_limited_per_client(client, monkeypatch):
+    monkeypatch.setattr("haven.auth.REGISTER_IP_LIMIT", 2)
+    assert register(client, email="one@example.com").status_code == 201
+    assert register(client, email="two@example.com").status_code == 201
+    response = register(client, email="three@example.com")
+    assert response.status_code == 429
+    assert response.json()["error"]["code"] == "rate_limited"
+
+
+def test_duplicate_registration_checks_email_before_hashing(client, monkeypatch):
+    assert register(client).status_code == 201
+    calls = []
+
+    def fail_hash(password):
+        calls.append(password)
+        raise AssertionError("hashing should be skipped for an existing email")
+
+    monkeypatch.setattr("haven.auth.hash_password", fail_hash)
+    response = register(client)
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "email_in_use"
+    assert calls == []
+
+
+def test_create_operator_reports_validation_and_duplicate_errors(client, monkeypatch):
+    from haven import create_operator
+
+    monkeypatch.setattr("builtins.input", lambda _: "not-an-email")
+    monkeypatch.setattr(create_operator, "getpass", lambda _: "operator-password")
+    with pytest.raises(SystemExit) as excinfo:
+        asyncio.run(create_operator.main())
+    assert "valid email" in str(excinfo.value).lower()
+
+    monkeypatch.setattr("builtins.input", lambda _: "operator@example.com")
+    monkeypatch.setattr(create_operator, "getpass", lambda _: "operator-password")
+    asyncio.run(create_operator.main())
+    with pytest.raises(SystemExit) as excinfo:
+        asyncio.run(create_operator.main())
+    assert "already exists" in str(excinfo.value).lower()
