@@ -152,6 +152,28 @@ test('an already-prefixed resident route still bootstraps exactly once', async (
   }
 });
 
+test('a native client never rewrites requests to the browser demo namespace', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: Call[] = [];
+  demoBrowser();
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), method: init?.method ?? 'GET', headers: new Headers(init?.headers), credentials: init?.credentials });
+    return new Response(JSON.stringify({ id: 'fam_1' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  try {
+    // config.demoMode is true in this file via EXPO_PUBLIC_DEMO_MODE, but the native platform flag wins.
+    const { makeHttpClient } = await import('../src/services/api/http');
+    const client = makeHttpClient('http://127.0.0.1:8000', async () => 'live-token', 1000, { isWeb: false });
+    const family = await client('/api/families/fam_1', z.object({ id: z.string() }));
+    assert.equal(family.id, 'fam_1');
+    assert.deepEqual(calls.map((call) => call.url), ['http://127.0.0.1:8000/api/families/fam_1']);
+    assert.equal(calls[0]?.headers.get('Authorization'), 'Bearer live-token');
+    assert.equal(calls[0]?.headers.get('X-Haven-Demo'), null);
+  } finally {
+    restoreBrowser(originalFetch);
+  }
+});
+
 test('a demo bootstrap failure times out cleanly and a later request can retry', async () => {
   const originalFetch = globalThis.fetch;
   const calls: { url: string; method: string }[] = [];

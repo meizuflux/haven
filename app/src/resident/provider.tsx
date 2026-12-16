@@ -1,6 +1,7 @@
 // Loads the household, plan and report statuses from the live API or the session-scoped demo API.
 // Checklist ticks and unsent messages are stored on this device; server reports own their status.
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { AppState, Platform } from 'react-native';
 import { z } from 'zod';
 import { isDemoMode, DEMO_RESIDENT_ID } from '../demo/mode';
 import { useAuth } from '../hooks/useAuth';
@@ -14,8 +15,11 @@ import {
 } from './api';
 import { checklistAfterSync, preparationSteps, type Step } from './checklist';
 import { residentEndpoints } from './endpoints';
-import { mergeReportMessages } from './reports';
+import { subscribeRefresh } from './refresh';
+import { mergeReportMessages, newMessageId } from './reports';
 import { describeChange } from './rules';
+import type { SaveHouseholdResult } from './save';
+import { createRequestSequencer } from './sequence';
 import { localMinute } from './time';
 import type { Broadcast, Household, Message, OfficialInstruction, Recommendation, Shelter, SystemNotice } from './types';
 
@@ -31,7 +35,11 @@ export interface View {
   broadcasts: Broadcast[];
   recommendation: Recommendation;
   lastChange: string[];
+  /** Local minute when the last plan change was detected, not the current poll time. */
+  lastChangeAt: number | null;
 }
+
+export type { SaveHouseholdResult } from './save';
 
 export interface ResidentState extends View {
   messages: Message[];
@@ -54,8 +62,10 @@ interface Ready {
   sendMessage: (body: string, retryId?: string) => void;
   /** Reload the current household, plan and report statuses. */
   refresh: () => void;
-  /** Resolves once the household edit is saved; rejects otherwise. */
-  saveHousehold: (h: Household) => Promise<void>;
+  /** Resolves once the household edit is saved; rejects when the save request fails. */
+  saveHousehold: (h: Household) => Promise<SaveHouseholdResult>;
+  /** Dismiss the "What changed" notice without removing the record from Updates. */
+  clearLastChange: () => void;
   canEditHousehold: boolean;
   isDemo: boolean;
   signOut: () => void;
@@ -122,8 +132,8 @@ function fetchAll(): Promise<Data | null> {
 }
 
 function snapshot(s: ResidentState): View {
-  const { now, household, shelters, instruction, broadcasts, recommendation, lastChange } = s;
-  return { now, household, shelters, instruction, broadcasts, recommendation, lastChange };
+  const { now, household, shelters, instruction, broadcasts, recommendation, lastChange, lastChangeAt } = s;
+  return { now, household, shelters, instruction, broadcasts, recommendation, lastChange, lastChangeAt };
 }
 
 function build(data: Data, local: Local, prev: ResidentState | null, title: string): ResidentState {
@@ -132,11 +142,14 @@ function build(data: Data, local: Local, prev: ResidentState | null, title: stri
   const recommendation = recommendationFromPlan(data.plan, household, shelters);
   const lines = prev ? describeChange(prev.recommendation, recommendation) : [];
   const now = localMinute(Date.now());
-  const notices: SystemNotice[] = lines.length ? [{ id: `NT-${Date.now()}`, at: now, title, lines }, ...(prev?.notices ?? [])] : prev?.notices ?? [];
+  const notices: SystemNotice[] = lines.length
+    ? [{ id: `NT-${Date.now()}-${(prev?.notices.length ?? 0) + 1}`, at: now, title, lines }, ...(prev?.notices ?? [])]
+    : prev?.notices ?? [];
   return {
     now, household, shelters, recommendation,
     instruction: instructionFromUpdates(data.updates), broadcasts: broadcastsFromUpdates(data.updates),
     lastChange: lines.length ? lines : prev?.lastChange ?? [],
+    lastChangeAt: lines.length ? now : prev?.lastChangeAt ?? null,
     messages: local.messages, notices, checked: local.checked,
     online: true, saved: null,
   };
@@ -160,50 +173,85 @@ export function ResidentProvider({ children }: { children: React.ReactNode }) {
     if (data.current) void cache.set(localKey(data.current.family.id), local.current).catch(() => {});
   }, []);
 
-  const sync = useCallback(async (title = 'Coordinators’ plan updated') => {
-    try {
-      const next = await fetchAll();
-      if (!next) { setPhase('setup'); return; }
-      if (!data.current || data.current.family.id !== next.family.id) {
-        const saved = await cache.get<Local>(localKey(next.family.id)).catch(() => null);
-        local.current = saved ? {
-          checked: saved.checked ?? [],
-          hurricane: saved.hurricane,
-          // A send interrupted by a reload is shown as failed so it can be retried.
-          messages: (saved.messages ?? []).map((m) => (m.state === 'sending' ? { ...m, state: 'failed' } : m)),
-        } : { checked: [], messages: [] };
+  const sequencer = useRef(createRequestSequencer()).current;
+  const latestSync = useRef<Promise<'ok' | 'failed' | 'superseded'>>(Promise.resolve('ok'));
+
+  const sync = useCallback(async (title = 'Coordinators’ plan updated'): Promise<'ok' | 'failed' | 'superseded'> => {
+    // Every request gets a sequence ticket. Only the newest request may mutate state, so a slow
+    // poll that started before a save or newer refresh can never overwrite newer data.
+    const ticket = sequencer.begin();
+    const run = (async (): Promise<'ok' | 'failed' | 'superseded'> => {
+      try {
+        const next = await fetchAll();
+        if (!ticket.isCurrent()) return 'superseded';
+        if (!next) { setPhase('setup'); return 'ok'; }
+        let nextLocal = local.current;
+        if (!data.current || data.current.family.id !== next.family.id) {
+          const saved = await cache.get<Local>(localKey(next.family.id)).catch(() => null);
+          if (!ticket.isCurrent()) return 'superseded';
+          nextLocal = saved ? {
+            checked: saved.checked ?? [],
+            hurricane: saved.hurricane,
+            // A send interrupted by a reload is shown as failed so it can be retried.
+            messages: (saved.messages ?? []).map((m) => (m.state === 'sending' ? { ...m, state: 'failed' } : m)),
+          } : { checked: [], messages: [] };
+        }
+        const reports = await http(residentEndpoints.reports(next.family.id), zReports)
+          .then((response) => response.reports).catch(() => null);
+        if (!ticket.isCurrent()) return 'superseded';
+        if (reports) {
+          nextLocal = { ...nextLocal, reports, messages: mergeReportMessages(nextLocal.messages, reports) };
+        }
+        nextLocal = {
+          ...nextLocal,
+          checked: checklistAfterSync(nextLocal.checked, nextLocal.hurricane, next.hurricane),
+          hurricane: next.hurricane,
+        };
+        local.current = nextLocal;
+        data.current = next;
+        persist();
+        setState((prev) => build(next, local.current, prev, title));
+        setError(null);
+        setLastSync(Date.now());
+        setPhase('ready');
+        return 'ok';
+      } catch (e) {
+        if (!ticket.isCurrent()) return 'superseded';
+        if (!isDemoMode && e instanceof ApiError && e.status === 401) { signOut(); return 'failed'; }
+        setError(errorText(e));
+        // Keep showing the last good data, clearly marked as saved, instead of failing the page.
+        setState((prev) => (prev ? { ...prev, online: false, saved: prev.saved ?? snapshot(prev) } : prev));
+        setPhase((p) => (p === 'loading' ? 'error' : p));
+        return 'failed';
       }
-      const reports = await http(residentEndpoints.reports(next.family.id), zReports)
-        .then((response) => response.reports).catch(() => null);
-      if (reports) {
-        local.current = { ...local.current, reports, messages: mergeReportMessages(local.current.messages, reports) };
-      }
-      local.current = {
-        ...local.current,
-        checked: checklistAfterSync(local.current.checked, local.current.hurricane, next.hurricane),
-        hurricane: next.hurricane,
-      };
-      data.current = next;
-      persist();
-      setState((prev) => build(next, local.current, prev, title));
-      setError(null);
-      setLastSync(Date.now());
-      setPhase('ready');
-    } catch (e) {
-      if (!isDemoMode && e instanceof ApiError && e.status === 401) { signOut(); return; }
-      setError(errorText(e));
-      // Keep showing the last good data, clearly marked as saved, instead of failing the page.
-      setState((prev) => (prev ? { ...prev, online: false, saved: prev.saved ?? snapshot(prev) } : prev));
-      setPhase((p) => (p === 'loading' ? 'error' : p));
+    })();
+    latestSync.current = run;
+    return run;
+  }, [signOut, persist, sequencer]);
+
+  const syncAndWait = useCallback(async (title?: string): Promise<'ok' | 'failed'> => {
+    let outcome = await sync(title);
+    // If a newer refresh superseded ours, wait for that newest outcome instead of reporting a failure.
+    while (outcome === 'superseded') {
+      const latest = latestSync.current;
+      const next = await latest;
+      if (next !== 'superseded') return next;
+      if (latest === latestSync.current) return 'failed';
     }
-  }, [signOut, persist]);
+    return outcome;
+  }, [sync]);
 
   useEffect(() => {
     void sync();
     const timer = setInterval(() => { void sync(); }, REFRESH_MS);
-    const focus = () => { if (typeof document === 'undefined' || document.visibilityState === 'visible') void sync(); };
-    if (typeof window !== 'undefined') { window.addEventListener('focus', focus); document.addEventListener('visibilitychange', focus); }
-    return () => { clearInterval(timer); if (typeof window !== 'undefined') { window.removeEventListener('focus', focus); document.removeEventListener('visibilitychange', focus); } };
+    const unsubscribe = subscribeRefresh({
+      platform: Platform.OS,
+      win: typeof window !== 'undefined' ? window : null,
+      doc: typeof document !== 'undefined' ? document : null,
+      appState: AppState,
+      refresh: () => { void sync(); },
+    });
+    return () => { clearInterval(timer); unsubscribe(); };
   }, [sync]);
 
   const toggleStep = useCallback((id: string) => {
@@ -213,21 +261,30 @@ export function ResidentProvider({ children }: { children: React.ReactNode }) {
     setState((prev) => (prev ? { ...prev, checked: local.current.checked } : prev));
   }, [persist]);
 
-  const saveHousehold = useCallback(async (household: Household) => {
+  const saveHousehold = useCallback(async (household: Household): Promise<SaveHouseholdResult> => {
     const family = data.current?.family;
     if (!family) throw new Error('Household not loaded yet');
+    const beforeVersion = data.current?.plan.version ?? null;
     setUpdating(true);
     try {
+      // PATCH recomputes inactive pools atomically on the backend, so a separate generatePlan call
+      // would only run a second full allocation pass.
       await http(residentEndpoints.family(family.id), familySchema, { method: 'PATCH', body: familyPatch(household, family) });
-      await http(residentEndpoints.generatePlan(family.id), planSchema, { method: 'POST' });
-      await sync('Household needs updated');
+      const syncOutcome = await syncAndWait('Household needs updated');
+      if (syncOutcome === 'failed') return { planUpdated: false, refreshFailed: true };
+      const afterVersion = data.current?.plan.version ?? null;
+      const planUpdated = beforeVersion !== null && afterVersion !== null && afterVersion > beforeVersion;
+      return { planUpdated, refreshFailed: false };
+    } catch (e) {
+      if (!isDemoMode && e instanceof ApiError && e.status === 401) signOut();
+      throw e;
     } finally { setUpdating(false); }
-  }, [sync]);
+  }, [syncAndWait, signOut]);
 
   const sendMessage = useCallback((body: string, retryId?: string) => {
     const family = data.current?.family;
     if (!family) return;
-    const id = retryId ?? `msg-${Date.now()}`;
+    const id = retryId ?? newMessageId(Date.now(), Math.random, local.current.messages.map((m) => m.id));
     const existing = local.current.messages.find((m) => m.id === id);
     const put = (m: Message) => {
       const list = local.current.messages;
@@ -254,13 +311,10 @@ export function ResidentProvider({ children }: { children: React.ReactNode }) {
     const disaster = (await listDisasters())[0];
     if (!disaster) throw new Error('No active emergency is listed by the service');
     const shelters = await listLiveShelters(disaster.id);
-    // Golden Gate Estates resident demo household location (or centre of shelters).
-    const lat = disaster.id === 'golden_gate_hurricane'
-      ? 26.31402411
-      : shelters.reduce((t, s) => t + s.location.latitude, 0) / Math.max(1, shelters.length);
-    const lng = disaster.id === 'golden_gate_hurricane'
-      ? -81.58765271
-      : shelters.reduce((t, s) => t + s.location.longitude, 0) / Math.max(1, shelters.length);
+    if (!shelters.length) throw new Error('No shelters are listed for this emergency yet');
+    // No address entry: place new households at the centre of the listed shelters.
+    const lat = shelters.reduce((t, s) => t + s.location.latitude, 0) / shelters.length;
+    const lng = shelters.reduce((t, s) => t + s.location.longitude, 0) / shelters.length;
     await http(residentEndpoints.families, familySchema, {
       method: 'POST',
       body: familyCreateBody(h, disaster.id, { latitude: lat, longitude: lng }),
@@ -271,6 +325,9 @@ export function ResidentProvider({ children }: { children: React.ReactNode }) {
 
   const retry = useCallback(() => { setPhase('loading'); void sync(); }, [sync]);
   const refresh = useCallback(() => { void sync(); }, [sync]);
+  const clearLastChange = useCallback(() => {
+    setState((prev) => (prev ? { ...prev, lastChange: [], lastChangeAt: null } : prev));
+  }, []);
 
   const value = useMemo<ResidentContext>(() => {
     if (phase === 'setup') return { phase, createHousehold, signOut };
@@ -278,11 +335,11 @@ export function ResidentProvider({ children }: { children: React.ReactNode }) {
       const view = !state.online && state.saved ? state.saved : snapshot(state);
       return {
         phase, state, view, steps: preparationSteps(state.household), updating, disasterName: data.current?.disaster.name ?? '', lastSync,
-        toggleStep, sendMessage, saveHousehold, canEditHousehold: true, isDemo: isDemoMode, signOut, refresh,
+        toggleStep, sendMessage, saveHousehold, clearLastChange, canEditHousehold: true, isDemo: isDemoMode, signOut, refresh,
       };
     }
     return { phase: phase === 'error' ? 'error' : 'loading', error, retry, signOut };
-  }, [phase, state, updating, lastSync, error, createHousehold, toggleStep, sendMessage, saveHousehold, retry, signOut, refresh]);
+  }, [phase, state, updating, lastSync, error, createHousehold, toggleStep, sendMessage, saveHousehold, clearLastChange, retry, signOut, refresh]);
 
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }

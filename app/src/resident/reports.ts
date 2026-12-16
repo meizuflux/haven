@@ -9,6 +9,22 @@ export function retryIdentity(message: Message) {
   return { body: message.body, retryId: message.id };
 }
 
+/** Collision-resistant client request id for a new help message. */
+export function newMessageId(now = Date.now(), random = Math.random, existing: string[] = []): string {
+  const base = `msg-${now.toString(36)}`;
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const id = `${base}-${random().toString(36).slice(2, 10)}`;
+    if (!existing.includes(id)) return id;
+  }
+  let suffix = existing.length;
+  let id = `${base}-${suffix}`;
+  while (existing.includes(id)) {
+    suffix += 1;
+    id = `${base}-${suffix}`;
+  }
+  return id;
+}
+
 export function reportMessage(report: ApiReport): Message {
   return {
     id: report.client_request_id ?? report.id,

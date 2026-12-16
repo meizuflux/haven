@@ -15,8 +15,9 @@ import { NEED_VISUAL, NeedBadge, ShelterArt, Stat } from './visuals';
 
 export const km = (h: Household, a: ShelterAssessment) => `${distanceKm(h.location, a.shelter).toFixed(1)} km`;
 
-export function Recommendation({ rec, household, now, updating, lastChange, onEditNeeds, onMessage, onAssistance }: {
-  rec: Rec; household: Household; now: number; updating: boolean; lastChange: string[];
+export function Recommendation({ rec, household, now, updating, lastChange, lastChangeAt, onDismissChange, onEditNeeds, onMessage, onAssistance }: {
+  rec: Rec; household: Household; now: number; updating: boolean; lastChange: string[]; lastChangeAt?: number | null;
+  onDismissChange?: () => void;
   onEditNeeds?: () => void; onMessage: () => void; onAssistance?: (kind: 'transport' | 'other') => void;
 }) {
   const { c, s } = useDash();
@@ -32,10 +33,11 @@ export function Recommendation({ rec, household, now, updating, lastChange, onEd
   }
 
   const changed = lastChange.length > 0 && (
-    <InlineNotice tone="primary" icon="refresh-cw" title="What changed">
+    <InlineNotice tone="primary" icon="refresh-cw" title="What changed"
+      action={onDismissChange ? <LinkButton title="Dismiss" icon="check" tone="neutral" onPress={onDismissChange} /> : undefined}>
       <View style={{ gap: 4 }}>
         {lastChange.map((line) => <Text key={line} style={s.noticeBody}>{line}</Text>)}
-        <Mono>Updated {clock(now)}</Mono>
+        <Mono>Updated {clock(lastChangeAt ?? now)}</Mono>
       </View>
     </InlineNotice>
   );
@@ -231,13 +233,16 @@ function AssessmentStats({ assessment, household }: { assessment: ShelterAssessm
     <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
       <Stat icon="navigation" value={km(household, assessment)} label="straight-line distance" />
       <Spaces assessment={assessment} household={household} />
-      <Stat icon="check-circle" value={`${assessment.checks.filter((x) => x.state === 'confirmed').length}/${assessment.checks.length}`} label="needs confirmed" tone={c.confirmed} />
+      {assessment.checks.length > 0
+        ? <Stat icon="check-circle" value={`${assessment.checks.filter((x) => x.state === 'confirmed').length}/${assessment.checks.length}`} label="needs confirmed" tone={c.confirmed} />
+        : <Stat icon="check-circle" value="None" label="extra shelter needs" tone={c.confirmed} />}
     </View>
   );
 }
 
 function Checks({ assessment }: { assessment: ShelterAssessment }) {
-  if (!assessment.checks.length) return null;
+  const { s } = useDash();
+  if (!assessment.checks.length) return <Text style={s.secondary}>No additional shelter needs are listed for your household.</Text>;
   return (
     <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }} accessibilityRole="list">
       {assessment.checks.map((x) => <NeedBadge key={x.requirement} glyph={NEED_VISUAL[x.requirement].glyph} label={NEED_VISUAL[x.requirement].short} state={x.state} detail={x.label} />)}
@@ -260,6 +265,7 @@ function Unknowns({ rec, assessment, onEditNeeds }: { rec: Rec; assessment: Shel
 function Spaces({ assessment, household }: { assessment: ShelterAssessment; household: Household }) {
   const { c } = useDash();
   const n = assessment.shelter.spaces;
+  if (assessment.spaceReserved) return <Stat icon="check-circle" value="Reserved" label="space in plan" tone={c.confirmed} />;
   if (n === null) return <Stat icon="help-circle" value="?" label="spaces not reported" tone={c.amber} />;
   if (n === 0) return <Stat icon="x-circle" value="Full" label="reported" tone={c.red} />;
   const short = n < household.adults + household.children;

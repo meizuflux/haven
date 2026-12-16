@@ -42,8 +42,11 @@ const LABELS: Record<Requirement, { needed: string; met: string; unmet: string; 
 /** Requirements this household has, with "possibly" for answers of "Not sure". */
 export function householdNeeds(h: Household): { requirement: Requirement; need: 'required' | 'possibly' }[] {
   const out: { requirement: Requirement; need: 'required' | 'possibly' }[] = [];
+  // The backend treats any accessibility note as requiring a wheelchair-accessible shelter.
+  const noteNeedsWheelchair = h.wheelchairEntrance !== 'no';
   if (h.structured) {
-    if (h.mobility === 'wheelchair' || h.stepFreeAccess === true) out.push({ requirement: 'wheelchairEntrance', need: 'required' });
+    // Notes still count in structured mode; ignoring them would disagree with the allocator.
+    if (h.mobility === 'wheelchair' || h.stepFreeAccess === true || noteNeedsWheelchair) out.push({ requirement: 'wheelchairEntrance', need: 'required' });
     else if (h.stepFreeAccess === null) out.push({ requirement: 'wheelchairEntrance', need: 'possibly' });
     if (h.petCount !== null ? h.petCount > 0 : h.pets) out.push({ requirement: 'pets', need: 'required' });
     else if (h.petCount === null) out.push({ requirement: 'pets', need: 'possibly' });
@@ -52,8 +55,7 @@ export function householdNeeds(h: Household): { requirement: Requirement; need: 
     if (h.refrigeration === true) out.push({ requirement: 'refrigeration', need: 'required' });
     else if (h.refrigeration === null) out.push({ requirement: 'refrigeration', need: 'possibly' });
   } else {
-    if (h.wheelchairEntrance === 'yes') out.push({ requirement: 'wheelchairEntrance', need: 'required' });
-    if (h.wheelchairEntrance === 'unknown') out.push({ requirement: 'wheelchairEntrance', need: 'possibly' });
+    if (noteNeedsWheelchair) out.push({ requirement: 'wheelchairEntrance', need: 'required' });
     if (h.pets) out.push({ requirement: 'pets', need: 'required' });
     if (h.poweredEquipment === 'yes') out.push({ requirement: 'poweredEquipment', need: 'required' });
     if (h.poweredEquipment === 'unknown') out.push({ requirement: 'poweredEquipment', need: 'possibly' });
@@ -68,7 +70,7 @@ export function householdSize(h: Household) {
 
 /** Availability timing is only meaningful when a space count was actually reported. */
 export function availabilityReport(assessment: ShelterAssessment, now: number) {
-  if (assessment.shelter.spaces === null) return null;
+  if (assessment.spaceReserved || assessment.shelter.spaces === null) return null;
   const at = assessment.shelter.spacesReportedAt;
   return { at, stale: now - at > STALE_AFTER_MINUTES };
 }
@@ -77,6 +79,7 @@ export function availabilityReport(assessment: ShelterAssessment, now: number) {
 export function householdUnknowns(h: Household): string[] {
   if (h.structured) {
     const out: string[] = [];
+    if (h.wheelchairEntrance === 'unknown') out.push('Whether anyone needs a wheelchair-accessible entrance');
     if (h.stepFreeAccess === null && h.mobility !== 'wheelchair') out.push('Whether anyone needs step-free access');
     if (h.equipmentPower === null) out.push('Whether anyone needs power for essential equipment');
     if (h.refrigeration === null) out.push('Whether refrigerated storage is needed');
@@ -90,7 +93,7 @@ export function householdUnknowns(h: Household): string[] {
   return out;
 }
 
-export function assess(h: Household, shelter: Shelter): ShelterAssessment {
+export function assess(h: Household, shelter: Shelter, options: { spaceReserved?: boolean } = {}): ShelterAssessment {
   const checks: RequirementCheck[] = householdNeeds(h).map(({ requirement, need }) => {
     const capability = shelter.capabilities[requirement];
     const words = LABELS[requirement];
@@ -101,20 +104,29 @@ export function assess(h: Household, shelter: Shelter): ShelterAssessment {
   const blockers: string[] = [];
   const unresolved: string[] = [];
   for (const check of checks) {
-    if (check.state === 'not_available' && check.need === 'required') blockers.push(check.label);
-    if (check.state === 'unknown') unresolved.push(check.label);
+    if (check.state === 'not_available') {
+      if (check.need === 'required') blockers.push(check.label);
+      // A possible need the shelter cannot meet is unresolved, never silently dropped.
+      else unresolved.push(`${check.label} (this may matter for your household)`);
+    } else if (check.state === 'unknown') unresolved.push(check.label);
   }
   if (shelter.status !== 'open') blockers.push('Shelter is closed');
 
   let spacesOk: boolean | null = null;
-  if (shelter.spaces === null) unresolved.push('Available space not reported');
+  if (options.spaceReserved) {
+    spacesOk = true;
+  } else if (shelter.spaces === null) unresolved.push('Available space not reported');
   else {
     spacesOk = shelter.spaces >= householdSize(h);
     if (!spacesOk) blockers.push(shelter.spaces === 0 ? 'Reported full' : `Only ${shelter.spaces} spaces reported`);
   }
 
   const eligible = blockers.length === 0;
-  return { shelter, checks, spacesOk, blockers, unresolved, eligible, verified: eligible && unresolved.length === 0 };
+  return {
+    shelter, checks, spacesOk,
+    ...(options.spaceReserved ? { spaceReserved: true } : {}),
+    blockers, unresolved, eligible, verified: eligible && unresolved.length === 0,
+  };
 }
 
 export interface PlacementDescription {
@@ -196,7 +208,16 @@ export function describeChange(before: Recommendation | null, after: Recommendat
         : `${a.shelter.name} is now the assigned shelter, but its fit is not fully confirmed.`);
     } else if (b) lines.push(`${b.shelter.name} can no longer be recommended.`);
   } else if (a && b && a.shelter.spaces !== b.shelter.spaces) {
-    lines.push(`${a.shelter.name} now reports ${a.shelter.spaces === 0 ? 'no' : a.shelter.spaces ?? 'no'} spaces available (was ${b.shelter.spaces ?? 'not reported'}).`);
+    const beforeSpaces = b.shelter.spaces === null ? 'not reported'
+      : b.shelter.spaces === 0 ? 'no spaces'
+      : `${b.shelter.spaces} ${b.shelter.spaces === 1 ? 'space' : 'spaces'}`;
+    if (a.shelter.spaces === null) {
+      lines.push(`${a.shelter.name} no longer reports available spaces (was ${beforeSpaces}).`);
+    } else {
+      const nowSpaces = a.shelter.spaces === 0 ? 'no spaces available'
+        : `${a.shelter.spaces} ${a.shelter.spaces === 1 ? 'space' : 'spaces'} available`;
+      lines.push(`${a.shelter.name} now reports ${nowSpaces} (was ${beforeSpaces}).`);
+    }
   }
   if (before.status !== after.status && sameDestination) {
     if (after.placement === 'provisional') lines.push(after.destination

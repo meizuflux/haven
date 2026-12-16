@@ -10,6 +10,14 @@ export function clock(minute: number): string {
   return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
 }
 
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** Format a local minute value as "Nov 8, 09:05" so updates and notices keep their date. */
+export function dateTime(minute: number): string {
+  const date = new Date((minute + new Date().getTimezoneOffset()) * 60000);
+  return `${MONTHS[date.getMonth()]} ${date.getDate()}, ${clock(minute)}`;
+}
+
 /** "12 min ago" relative to `now`. */
 export function ago(now: number, then: number): string {
   const d = Math.max(0, Math.round(now - then));

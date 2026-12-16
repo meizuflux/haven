@@ -73,11 +73,11 @@ html, body, #root { background: #F0F6FC; }
 :root { --color-focus: #246B68; --color-selection: #DFEDEA; --color-paper: #F0F6FC; }
 html[data-theme="dark"] { --color-focus: #8BCFC5; --color-selection: #19312F; --color-ink: #F0F6FC; --color-paper: #0D1117; }
 html[data-theme="dark"], html[data-theme="dark"] body, html[data-theme="dark"] #root { background: #0D1117; }
-/* Focus rings for radios, tab panels and focused headings */
+/* Focus rings for radios, tab panels and focused headings; follows the light/dark focus token. */
 [role="radio"]:focus-visible,
 [role="tabpanel"] [role="button"]:focus-visible,
 [role="heading"]:focus-visible {
-  outline: 2px solid #07717C;
+  outline: 2px solid var(--color-focus);
   outline-offset: 3px;
 }
 [role="heading"]:focus:not(:focus-visible) { outline: none; }

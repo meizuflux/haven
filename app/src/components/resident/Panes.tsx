@@ -5,6 +5,7 @@ import { Pressable, Text, View } from 'react-native';
 import { type } from '../../constants/theme';
 import type { Step } from '../../resident/checklist';
 import { retryIdentity } from '../../resident/reports';
+import { householdSaveNotice, type SaveHouseholdResult } from '../../resident/save';
 import type { Broadcast, Household, Message, OfficialInstruction, Recommendation as Rec, SystemNotice } from '../../resident/types';
 import { Alternatives } from './Alternatives';
 import { HouseholdFit, NeedsFields } from './Household';
@@ -27,15 +28,17 @@ export function PaneTitle({ title, subtitle }: { title: string; subtitle?: strin
   );
 }
 
-export function PlanPane({ rec, household, now, updating, lastChange, instruction, onEditNeeds, onMessage, onAssistance }: {
-  rec: Rec; household: Household; now: number; updating: boolean; lastChange: string[]; instruction: OfficialInstruction | null;
+export function PlanPane({ rec, household, now, updating, lastChange, lastChangeAt, instruction, onDismissChange, onEditNeeds, onMessage, onAssistance }: {
+  rec: Rec; household: Household; now: number; updating: boolean; lastChange: string[]; lastChangeAt?: number | null; instruction: OfficialInstruction | null;
+  onDismissChange?: () => void;
   onEditNeeds?: () => void; onMessage: () => void; onAssistance?: (kind: 'transport' | 'other') => void;
 }) {
   return (
     <View style={{ gap: 24 }}>
       <PaneTitle title="Your assigned shelter" />
       {instruction && <OfficialInstructionBand instruction={instruction} />}
-      <Recommendation rec={rec} household={household} now={now} updating={updating} lastChange={lastChange}
+      <Recommendation rec={rec} household={household} now={now} updating={updating} lastChange={lastChange} lastChangeAt={lastChangeAt}
+        onDismissChange={onDismissChange}
         onEditNeeds={onEditNeeds} onMessage={onMessage} onAssistance={onAssistance} />
       {!updating && <Journey rec={rec} household={household} />}
       {!updating && <Alternatives rec={rec} household={household} />}
@@ -95,23 +98,24 @@ export function MessagesPane({ messages, online, onSend }: { messages: Message[]
 
 export function HouseholdPane({ household, rec, online, editing, onEditing, onSave, canEdit = true, isDemo = false, onViewPlan, emergency, onSignOut }: {
   household: Household; rec: Rec; online: boolean; editing: boolean; onEditing: (on: boolean) => void;
-  onSave: (h: Household) => Promise<void>; canEdit?: boolean; isDemo?: boolean; onViewPlan: () => void; emergency: string; onSignOut: () => void;
+  onSave: (h: Household) => Promise<SaveHouseholdResult>; canEdit?: boolean; isDemo?: boolean; onViewPlan: () => void; emergency: string; onSignOut: () => void;
 }) {
   const { c, s } = useDash();
   const [draft, setDraft] = useState(household);
   const [error, setError] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
+  const [saved, setSaved] = useState<{ tone: 'confirmed' | 'attention'; title: string; body: string } | null>(null);
   const [busy, setBusy] = useState(false);
-  const start = () => { setDraft(household); setError(null); setSaved(false); onEditing(true); };
+  const start = () => { setDraft(household); setError(null); setSaved(null); onEditing(true); };
   const save = async () => {
     if (!online) { setError('You are offline. Your answers are kept here. Save again when you reconnect.'); return; }
     setBusy(true);
     setError(null);
     try {
-      await onSave(draft);
+      const result = await onSave(draft);
       onEditing(false);
-      setSaved(true);
+      setSaved(householdSaveNotice(result));
     } catch (e) {
+      setSaved(null);
       setError(`${e instanceof Error ? e.message : 'Something went wrong'}. Your answers are kept here; try again.`);
     } finally { setBusy(false); }
   };
@@ -132,15 +136,10 @@ export function HouseholdPane({ household, rec, online, editing, onEditing, onSa
         </View>
         <LinkButton title={isDemo ? 'Reset demo' : 'Sign out'} icon={isDemo ? 'rotate-cw' : 'log-out'} tone="neutral" onPress={onSignOut} />
       </View>
-      {!canEdit && (
-        <Text style={s.secondary}>
-          Household edits are disabled in the public demo so your assigned shelter stays matched to the precomputed plan.
-        </Text>
-      )}
       {saved && !editing && (
-        <InlineNotice tone="confirmed" icon="check-circle" title="Saved"
-          action={<LinkButton title="View plan" icon="map" onPress={() => { setSaved(false); onViewPlan(); }} />}>
-          Your plan has been updated with these answers.
+        <InlineNotice tone={saved.tone} icon={saved.tone === 'confirmed' ? 'check-circle' : 'alert-triangle'} title={saved.title}
+          action={<LinkButton title="View plan" icon="map" onPress={() => { setSaved(null); onViewPlan(); }} />}>
+          {saved.body}
         </InlineNotice>
       )}
       {canEdit && editing ? (

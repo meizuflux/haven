@@ -1,7 +1,7 @@
 // Haven backend contract and its mapping onto the resident app model. Pure functions only, so the
 // mapping is testable. The backend's allocation plan decides the destination.
 import { z } from 'zod';
-import { assess, householdUnknowns, whyNot } from './rules';
+import { assess, householdSize, householdUnknowns, whyNot } from './rules';
 import { localMinute } from './time';
 import type { Answer, Broadcast, Household, OfficialInstruction, Recommendation, Shelter, ShelterAssessment } from './types';
 
@@ -69,16 +69,40 @@ export type ApiReport = z.infer<typeof reportSchema>;
 /** Source label for official updates published through the coordination service. */
 export const AUTHORITY = 'Emergency management';
 
-// The backend stores accessibility and care needs as free text; these phrases round-trip the answers.
+// The backend stores accessibility and care needs as free text; these phrases round-trip legacy answers.
 const WHEELCHAIR_YES = 'Wheelchair-accessible entrance needed';
 const WHEELCHAIR_UNSURE = 'Not sure whether a wheelchair-accessible entrance is needed';
 const POWER_YES = 'Uses powered essential equipment';
 const POWER_UNSURE = 'May use powered essential equipment';
 const TRANSPORT = 'Needs help with transport';
+const STRUCTURED_KEYS = ['mobility', 'step_free_access', 'equipment_power', 'refrigeration', 'pickup_required', 'pet_count'] as const;
 
 function powerAnswer(text: string): Answer {
   if (text.includes(POWER_UNSURE)) return 'unknown';
   return text.includes(POWER_YES) || /oxygen|ventilator|dialysis|cpap|electric|powered/i.test(text) ? 'yes' : 'no';
+}
+
+/** Remove only synthetic round-trip phrases, keeping any user-authored free text intact. */
+function stripPhrases(text: string | null | undefined, phrases: string[]): string {
+  let out = text ?? '';
+  for (const phrase of phrases) out = out.split(phrase).join('');
+  return out.split(';').map((part) => part.trim()).filter(Boolean).join('; ');
+}
+
+function joinNotes(...parts: (string | null | undefined)[]): string {
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const part of parts) {
+    for (const segment of (part ?? '').split(';').map((item) => item.trim()).filter(Boolean)) {
+      if (!seen.has(segment)) { seen.add(segment); kept.push(segment); }
+    }
+  }
+  return kept.join('; ');
+}
+
+/** The backend emits the structured keys as null on legacy profiles, so presence alone is not enough. */
+function hasStructuredValues(needs: ApiFamily['needs']): boolean {
+  return STRUCTURED_KEYS.some((key) => needs[key] !== null && needs[key] !== undefined);
 }
 
 export function householdFromFamily(f: ApiFamily, label: string): Household {
@@ -92,10 +116,9 @@ export function householdFromFamily(f: ApiFamily, label: string): Household {
     mobility: f.needs.mobility ?? null, stepFreeAccess: f.needs.step_free_access ?? null,
     equipmentPower: f.needs.equipment_power ?? null, refrigeration: f.needs.refrigeration ?? null,
     pickupRequired: f.needs.pickup_required ?? null, petCount: f.needs.pet_count ?? null,
-    structured: ['mobility', 'step_free_access', 'equipment_power', 'refrigeration', 'pickup_required', 'pet_count']
-      .some((key) => key in f.needs),
+    structured: hasStructuredValues(f.needs),
     // The backend treats any accessibility note as needing a wheelchair-accessible shelter.
-    wheelchairEntrance: !access ? 'no' : access === WHEELCHAIR_UNSURE ? 'unknown' : 'yes',
+    wheelchairEntrance: !access ? 'no' : access.includes(WHEELCHAIR_UNSURE) ? 'unknown' : 'yes',
     poweredEquipment: powerAnswer(care),
     vehicle: f.resources.has_car ? 'yes' : 'no',
     transportHelp: care.includes(TRANSPORT) ? 'yes' : 'no',
@@ -105,26 +128,53 @@ export function householdFromFamily(f: ApiFamily, label: string): Household {
 
 /** PATCH body for household edits. Keeps unrelated free-text notes the backend already has. */
 export function familyPatch(h: Household, current: ApiFamily | null) {
-  const strip = (text: string | null | undefined, phrases: string[]) =>
-    phrases.reduce((t, p) => t.replace(p, ''), text ?? '').replace(/(;\s*)+/g, '; ').replace(/^;\s*|;\s*$/g, '').trim();
-  const custom = strip(current?.needs.accessibility_notes, [WHEELCHAIR_YES, WHEELCHAIR_UNSURE]);
-  const accessibility = h.wheelchairEntrance === 'no' ? null
-    : h.wheelchairEntrance === 'unknown' ? WHEELCHAIR_UNSURE
-    : custom || WHEELCHAIR_YES;
-  const other = [strip(current?.needs.other_special_care, [POWER_YES, POWER_UNSURE, TRANSPORT])];
-  if (h.poweredEquipment === 'yes') other.push(POWER_YES);
-  if (h.poweredEquipment === 'unknown') other.push(POWER_UNSURE);
-  if (h.transportHelp === 'yes') other.push(TRANSPORT);
-  const otherText = other.filter(Boolean).join('; ');
+  const customAccess = stripPhrases(current?.needs.accessibility_notes, [WHEELCHAIR_YES, WHEELCHAIR_UNSURE]);
+  const customOther = stripPhrases(current?.needs.other_special_care, [POWER_YES, POWER_UNSURE, TRANSPORT]);
+  let accessibility: string | null;
+  let otherText: string | null;
+  if (h.structured) {
+    // Structured answers are authoritative. Keep custom notes but never synthesize legacy flag phrases.
+    accessibility = customAccess || null;
+    otherText = customOther || null;
+  } else {
+    accessibility = h.wheelchairEntrance === 'no' ? null
+      : h.wheelchairEntrance === 'unknown' ? joinNotes(customAccess, WHEELCHAIR_UNSURE)
+      : customAccess || WHEELCHAIR_YES;
+    otherText = joinNotes(
+      customOther,
+      h.poweredEquipment === 'yes' ? POWER_YES : h.poweredEquipment === 'unknown' ? POWER_UNSURE : '',
+      h.transportHelp === 'yes' ? TRANSPORT : '',
+    ) || null;
+  }
+  const needs: {
+    pets: boolean;
+    accessibility_notes: string | null;
+    other_special_care: string | null;
+    mobility?: Household['mobility'];
+    step_free_access?: boolean | null;
+    equipment_power?: boolean | null;
+    refrigeration?: boolean | null;
+    pickup_required?: boolean | null;
+    pet_count?: number | null;
+  } = {
+    pets: h.pets,
+    accessibility_notes: accessibility,
+    other_special_care: otherText,
+  };
+  if (h.structured) {
+    needs.mobility = h.mobility;
+    needs.step_free_access = h.stepFreeAccess;
+    needs.equipment_power = h.equipmentPower;
+    needs.refrigeration = h.refrigeration;
+    needs.pickup_required = h.pickupRequired;
+    needs.pet_count = h.petCount;
+  }
   return {
     adults: h.adults,
     children: h.children,
-    needs: {
-      pets: h.pets, accessibility_notes: accessibility, other_special_care: otherText || null,
-      mobility: h.mobility, step_free_access: h.stepFreeAccess, equipment_power: h.equipmentPower,
-      refrigeration: h.refrigeration, pickup_required: h.pickupRequired, pet_count: h.petCount,
-    },
-    resources: { has_car: h.vehicle === 'yes' },
+    needs,
+    // The backend only stores a boolean car flag; never silently record "Not sure" as "No".
+    ...(h.vehicle !== 'unknown' ? { resources: { has_car: h.vehicle === 'yes' } } : {}),
   };
 }
 
@@ -137,7 +187,7 @@ export function familyCreateBody(h: Household, disasterId: string, location: { l
     children: patch.children,
     location,
     needs: { ...patch.needs, immediate_medication: false, medical_notes: null },
-    resources: patch.resources,
+    ...(patch.resources ? { resources: patch.resources } : {}),
   };
 }
 
@@ -180,12 +230,20 @@ export function recommendationFromPlan(plan: ApiPlan, h: Household, shelters: Sh
   let destination: ShelterAssessment | null = null;
   if (plan.status === 'recommended' && plan.shelter) {
     const listed = all.find((a) => a.shelter.id === plan.shelter!.id);
+    const listedShelter = shelters.find((s) => s.id === plan.shelter!.id);
     const fromPlan = shelterFromApi({
       ...plan.shelter, disaster_id: plan.disaster_id, capacity: { total_people: 0, available_people: 0 }, updated_at: plan.updated_at,
     });
+    // GET /shelters reports capacity after the plan already reserved this household's spaces. A
+    // confirmed reservation therefore covers the space check even when available_people is now 0.
+    // Plan warnings/alerts and capability checks still apply unchanged.
+    const reservedSpace = !!listedShelter && plan.capacity_reserved && plan.shelter.status !== 'full'
+      && listedShelter.status === 'open' && listedShelter.spaces !== null && listedShelter.spaces < householdSize(h);
     // The plan does not carry available capacity. Only an explicit full status is known to be zero;
     // an open shelter missing from the list must not be reported as full.
-    destination = listed ?? assess(h, plan.shelter.status === 'full' ? fromPlan : { ...fromPlan, spaces: null });
+    destination = listed
+      ? (reservedSpace ? assess(h, listedShelter, { spaceReserved: true }) : listed)
+      : assess(h, plan.shelter.status === 'full' ? fromPlan : { ...fromPlan, spaces: null });
   }
   const mismatch = plan.alerts.some((a) => a.severity === 'critical' || a.code === 'shelter_needs_mismatch' || a.code === 'shelter_capacity_overflow');
   // Only an explicit "confirmed" placement can support a recommendation. Older plans that do not

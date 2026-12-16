@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { DEMO_RESIDENT_ID, isDemoMode } from '../demo/mode';
 import { listenForDemoReset, resetDemoSession } from '../demo/session';
 import { http } from '../services/api/client';
+import { clearTokenSafely, endSession, isAlreadyRegistered, isAuthRejection, registrationRetryMessage } from '../services/api/auth';
 import { session } from '../services/api/session';
 
 const userSchema = z.object({ id: z.string(), role: z.enum(['family', 'operator']), family_id: z.string().nullable() });
@@ -42,7 +43,8 @@ function LiveAuthProvider({ children }: { children: React.ReactNode }) {
           if (live) setUser(me);
         }
       } catch (e) {
-        await session.setToken(null);
+        // A network timeout or server error must not delete a still-valid saved token.
+        if (isAuthRejection(e)) await clearTokenSafely(() => session.setToken(null));
         if (live) setError(e instanceof Error ? e.message : 'Please sign in again.');
       } finally {
         if (live) setReady(true);
@@ -54,16 +56,37 @@ function LiveAuthProvider({ children }: { children: React.ReactNode }) {
   async function authenticate(email: string, password: string, register: boolean) {
     setError('');
     const body = { email: email.trim(), password };
-    if (register) await http('/api/auth/register', z.object({ user_id: z.string(), role: z.literal('family') }), { method: 'POST', body });
-    const login = await http('/api/auth/login', loginSchema, { method: 'POST', body });
+    let registered = false;
+    if (register) {
+      try {
+        await http('/api/auth/register', z.object({ user_id: z.string(), role: z.literal('family') }), { method: 'POST', body });
+        registered = true;
+      } catch (e) {
+        if (isAlreadyRegistered(e)) {
+          throw new Error('An account with this email already exists. Switch to “Sign in” and try again.');
+        }
+        throw e;
+      }
+    }
+    let login: z.infer<typeof loginSchema>;
+    try {
+      login = await http('/api/auth/login', loginSchema, { method: 'POST', body });
+    } catch (e) {
+      throw registered ? new Error(registrationRetryMessage(e)) : e;
+    }
     if (login.user.role !== 'family') throw new Error('Use a family account in this app.');
-    await session.setToken(login.access_token);
+    try { await session.setToken(login.access_token); } catch {
+      throw new Error('Signed in, but this device could not save your session. Please try again.');
+    }
     setUser(login.user);
   }
 
   async function signOut() {
-    try { await http('/api/auth/logout', z.null(), { method: 'POST' }); }
-    finally { await session.setToken(null); setUser(null); }
+    setUser(null);
+    await endSession(
+      () => http('/api/auth/logout', z.null(), { method: 'POST', timeout: 3000 }),
+      () => session.setToken(null),
+    );
   }
 
   return (
@@ -74,23 +97,25 @@ function LiveAuthProvider({ children }: { children: React.ReactNode }) {
 }
 
 function DemoAuthProvider({ children }: { children: React.ReactNode }) {
+  const [error, setError] = useState('');
   // Public demo reads need no bearer token; drop any token left by an earlier live-API build.
-  useEffect(() => { void session.setToken(null); }, []);
+  useEffect(() => { void clearTokenSafely(() => session.setToken(null)); }, []);
   // The shared demo shell resets the server session and reloads both frames; drop device state first.
   useEffect(() => listenForDemoReset(), []);
 
   async function reset() {
+    setError('');
     try {
       await resetDemoSession();
       if (typeof window !== 'undefined') window.location.reload();
-    } catch (error) {
-      console.error('Could not reset the demo session', error);
+    } catch (resetError) {
+      setError(resetError instanceof Error ? resetError.message : 'Could not reset the demo session. Please try again.');
     }
   }
 
   return (
     <AuthContext.Provider
-      value={{ user: DEMO_RESIDENT, ready: true, error: '', isDemo: true, authenticate: reset, signOut: reset, resetDemo: reset }}
+      value={{ user: DEMO_RESIDENT, ready: true, error, isDemo: true, authenticate: reset, signOut: reset, resetDemo: reset }}
     >
       {children}
     </AuthContext.Provider>

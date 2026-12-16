@@ -1,7 +1,8 @@
 // The household: members and needs as a simple list, matched against the destination, plus the form
 // used to edit them (inline on the Household tab, or in a sheet for first-time setup).
-import React, { useEffect, useState } from 'react';
-import { Modal, Pressable, ScrollView, Text, View } from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import { Modal, Platform, Pressable, ScrollView, Text, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { type } from '../../constants/theme';
 import type { Answer, Household, Recommendation, Requirement } from '../../resident/types';
 import { Icon } from './Icon';
@@ -31,7 +32,7 @@ export function HouseholdFit({ household, rec, onEdit, heading }: { household: H
         : []),
     ...(household.structured
       ? [{ key: 'stepfree', glyph: 'wheelchair' as const, value: needed(household.stepFreeAccess), label: 'Step-free access',
-        requirement: household.stepFreeAccess !== false || household.mobility === 'wheelchair' ? 'wheelchairEntrance' as const : undefined }]
+        requirement: household.stepFreeAccess !== false || household.mobility === 'wheelchair' || household.wheelchairEntrance !== 'no' ? 'wheelchairEntrance' as const : undefined }]
       : []),
     ...(household.structured
       ? [{ key: 'power', glyph: 'power' as const, value: needed(household.equipmentPower), label: 'Equipment power',
@@ -157,7 +158,13 @@ function PetField({ value, onChange }: { value: number | null; onChange: (value:
 /** The household questions. The caller owns the draft, so answers survive a failed save. */
 export function NeedsFields({ draft, setDraft }: { draft: Household; setDraft: React.Dispatch<React.SetStateAction<Household>> }) {
   const { s } = useDash();
-  const set = <K extends keyof Household>(key: K, value: Household[K]) => setDraft((d) => ({ ...d, [key]: value }));
+  const structuredKeys: (keyof Household)[] = ['mobility', 'stepFreeAccess', 'equipmentPower', 'refrigeration', 'pickupRequired', 'petCount'];
+  const set = <K extends keyof Household>(key: K, value: Household[K]) => setDraft((d) => ({
+    ...d,
+    [key]: value,
+    // Editing any structured planning control explicitly opts this profile into structured mode.
+    ...(structuredKeys.includes(key) ? { structured: true } : {}),
+  }));
   return (
     <>
       <Text style={s.secondary}>Not sure? That’s fine. We’ll show what’s still unknown.</Text>
@@ -171,30 +178,73 @@ export function NeedsFields({ draft, setDraft }: { draft: Household; setDraft: R
       <TriState label="Does essential equipment need power?" value={draft.equipmentPower} onChange={(v) => set('equipmentPower', v)} />
       <TriState label="Is refrigeration needed?" value={draft.refrigeration} onChange={(v) => set('refrigeration', v)} />
       <TriState label="Is pickup assistance needed?" value={draft.pickupRequired} onChange={(v) => set('pickupRequired', v)} />
-      <PetField value={draft.petCount} onChange={(n) => { set('petCount', n); set('pets', (n ?? 0) > 0); }} />
+      <PetField value={draft.petCount} onChange={(n) => { set('petCount', n); setDraft((d) => ({ ...d, pets: (n ?? 0) > 0 })); }} />
       <Choice label="Do you have a vehicle you can use?" value={draft.vehicle} onChange={(v) => set('vehicle', v)} options={ANSWERS} />
     </>
   );
 }
 
 /** First-time household setup in a sheet. Answers are kept if saving fails. */
-export function SetupSheet({ visible, household, onSave, onSignOut, error, isDemo = false }: { visible: boolean; household: Household; onSave: (h: Household) => void; onSignOut: () => void; error: string | null; isDemo?: boolean }) {
+export function SetupSheet({ visible, household, onSave, onSignOut, error, isDemo = false, onClose }: {
+  visible: boolean; household: Household; onSave: (h: Household) => void; onSignOut: () => void; error: string | null; isDemo?: boolean; onClose?: () => void;
+}) {
   const { c, s } = useDash();
+  const insets = useSafeAreaInsets();
   const [draft, setDraft] = useState(household);
+  const dialog = useRef<View>(null);
   useEffect(() => { if (visible) setDraft(household); }, [visible]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!visible) return;
+    if (Platform.OS !== 'web' || typeof document === 'undefined') return;
+    const node = dialog.current as unknown as HTMLElement | null;
+    const focusable = () => (node
+      ? Array.from(node.querySelectorAll<HTMLElement>('button, [href], input, select, textarea, [role="button"], [role="radio"], [tabindex]:not([tabindex="-1"])'))
+        .filter((el) => !el.hasAttribute('disabled') && el.getAttribute('aria-disabled') !== 'true')
+      : []);
+    const previous = document.activeElement as HTMLElement | null;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onClose?.();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const items = focusable();
+      if (!items.length) { event.preventDefault(); return; }
+      const first = items[0]!;
+      const last = items[items.length - 1]!;
+      const active = document.activeElement as HTMLElement | null;
+      if (event.shiftKey && (active === first || !node?.contains(active))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    const timer = setTimeout(() => focusable()[0]?.focus(), 0);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('keydown', onKeyDown);
+      previous?.focus?.();
+    };
+  }, [visible, onClose]);
+
   return (
-    <Modal visible={visible} transparent animationType="fade">
-      <View style={{ flex: 1, backgroundColor: 'rgba(20,45,66,0.45)', alignItems: 'center', justifyContent: 'flex-end' }}>
-        <View role="dialog" aria-modal aria-label="Set up your household"
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={() => { onClose?.(); }}>
+      <View style={{ flex: 1, backgroundColor: 'rgba(20,45,66,0.45)', alignItems: 'center', justifyContent: 'flex-end', paddingTop: insets.top }}>
+        <View ref={dialog} role="dialog" aria-modal aria-label="Set up your household"
           style={{ width: '100%', maxWidth: 480, maxHeight: '92%', backgroundColor: c.surface, borderTopLeftRadius: 16, borderTopRightRadius: 16 }}>
           <View style={{ padding: 20, paddingBottom: 12, borderBottomWidth: 1, borderBottomColor: c.border }}>
             <Text accessibilityRole="header" aria-level={2} style={s.h2}>Set up your household</Text>
           </View>
-          <ScrollView contentContainerStyle={{ padding: 20, gap: 20 }}>
+          <ScrollView contentContainerStyle={{ padding: 20, gap: 20 }} keyboardShouldPersistTaps="handled">
             <NeedsFields draft={draft} setDraft={setDraft} />
             {error && <InlineNotice tone="critical" icon="alert-circle" title="Not saved">{error}</InlineNotice>}
           </ScrollView>
-          <View style={{ padding: 20, paddingTop: 12, gap: 4, borderTopWidth: 1, borderTopColor: c.border }}>
+          <View style={{ padding: 20, paddingTop: 12, paddingBottom: Math.max(20, insets.bottom + 12), gap: 4, borderTopWidth: 1, borderTopColor: c.border }}>
             <Action testID="resident-household-create" title="Create household" icon="check" onPress={() => onSave(draft)} />
             <LinkButton title={isDemo ? 'Reset demo' : 'Sign out'} icon={isDemo ? 'rotate-cw' : 'log-out'} tone="neutral" onPress={onSignOut} />
           </View>

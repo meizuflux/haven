@@ -1,9 +1,9 @@
 // Official broadcasts, plan-change notices, and the conversation with the coordination desk.
 // Message states are sending / sent / failed only. Nothing claims "delivered" or "read".
 import React, { useState } from 'react';
-import { Pressable, Text, TextInput, View } from 'react-native';
+import { KeyboardAvoidingView, Platform, Pressable, Text, TextInput, View } from 'react-native';
 import { type } from '../../constants/theme';
-import { clock } from '../../resident/time';
+import { clock, dateTime } from '../../resident/time';
 import type { Broadcast, Message, SystemNotice } from '../../resident/types';
 import { Icon } from './Icon';
 import { InlineNotice, LinkButton, Mono, StatusLabel, useDash } from './parts';
@@ -22,7 +22,7 @@ export function Official({ broadcasts }: { broadcasts: Broadcast[] }) {
           <Text style={s.h3}>{b.title}</Text>
           <Text style={s.body}>{b.body}</Text>
           <Text style={s.secondary}>From {b.authority}</Text>
-          <Mono>{clock(b.at)}</Mono>
+          <Mono>{dateTime(b.at)}</Mono>
         </View>
       ))}
     </>
@@ -38,7 +38,7 @@ export function Changes({ notices }: { notices: SystemNotice[] }) {
         <View key={n.id} style={{ gap: 4, paddingTop: i ? 16 : 0, borderTopWidth: i ? 1 : 0, borderTopColor: c.border }}>
           <Text style={s.h3}>{n.title}</Text>
           {n.lines.map((line) => <Text key={line} style={s.body}>{line}</Text>)}
-          <Mono>{clock(n.at)} · Haven</Mono>
+          <Mono>{dateTime(n.at)} · Haven</Mono>
         </View>
       ))}
     </>
@@ -89,15 +89,17 @@ export function Composer({ sending, onSend }: { sending: boolean; onSend: (body:
   const ready = !!draft.trim() && !sending;
   const send = () => { const body = draft.trim(); if (!body || sending) return; onSend(body); setDraft(''); };
   return (
-    <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 8, padding: 10, backgroundColor: c.surface, borderTopWidth: 1, borderTopColor: c.border }}>
-      <TextInput testID="resident-message-input" value={draft} onChangeText={setDraft} multiline accessibilityLabel="Message the coordination desk"
-        placeholder="Message the coordination desk" placeholderTextColor={c.muted}
-        style={{ flex: 1, minHeight: 44, maxHeight: 120, borderWidth: 1, borderColor: c.fieldBorder, borderRadius: 22, paddingHorizontal: 16, paddingVertical: 10,
-          fontFamily: type.family, fontSize: 16, lineHeight: 22, color: c.text, backgroundColor: c.surface }} />
-      <Pressable testID="resident-message-send" accessibilityRole="button" accessibilityLabel={sending ? 'Sending message' : 'Send message'} disabled={!ready} onPress={send}
-        style={({ pressed }) => [{ width: 44, height: 44, borderRadius: 22, backgroundColor: c.green, alignItems: 'center', justifyContent: 'center' }, (!ready || pressed) && { opacity: ready ? 0.7 : 0.4 }]}>
-        <Icon name="send" size={19} color={c.onPrimary} />
-      </Pressable>
-    </View>
+    <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : Platform.OS === 'android' ? 'height' : undefined}>
+      <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 8, padding: 10, backgroundColor: c.surface, borderTopWidth: 1, borderTopColor: c.border }}>
+        <TextInput testID="resident-message-input" value={draft} onChangeText={setDraft} multiline maxLength={10000} accessibilityLabel="Message the coordination desk"
+          placeholder="Message the coordination desk" placeholderTextColor={c.muted}
+          style={{ flex: 1, minHeight: 44, maxHeight: 120, borderWidth: 1, borderColor: c.fieldBorder, borderRadius: 22, paddingHorizontal: 16, paddingVertical: 10,
+            fontFamily: type.family, fontSize: 16, lineHeight: 22, color: c.text, backgroundColor: c.surface }} />
+        <Pressable testID="resident-message-send" accessibilityRole="button" accessibilityLabel={sending ? 'Sending message' : 'Send message'} disabled={!ready} onPress={send}
+          style={({ pressed }) => [{ width: 44, height: 44, borderRadius: 22, backgroundColor: c.green, alignItems: 'center', justifyContent: 'center' }, (!ready || pressed) && { opacity: ready ? 0.7 : 0.4 }]}>
+          <Icon name="send" size={19} color={c.onPrimary} />
+        </Pressable>
+      </View>
+    </KeyboardAvoidingView>
   );
 }

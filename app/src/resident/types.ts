@@ -100,6 +100,8 @@ export interface ShelterAssessment {
   shelter: Shelter;
   checks: RequirementCheck[];
   spacesOk: boolean | null;
+  /** True when the coordination plan already counted space for this household here. */
+  spaceReserved?: boolean;
   /** Reasons the shelter cannot be used at all. */
   blockers: string[];
   /** Things that could not be confirmed. */

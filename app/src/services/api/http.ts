@@ -12,7 +12,15 @@ export function residentDemoPath(path: string): string {
   return `/api/demo/resident/${path.slice('/api/'.length)}`;
 }
 
-export function makeHttpClient(baseUrl: string, getToken: () => Promise<string | null>, timeoutMs = 15000) {
+export interface HttpClientOptions {
+  /** Explicit platform signal. Native builds pass false so browser demo routing never runs there. */
+  isWeb?: boolean;
+}
+
+export function makeHttpClient(baseUrl: string, getToken: () => Promise<string | null>, timeoutMs = 15000, options: HttpClientOptions = {}) {
+  // The default keeps standalone/test callers working when they provide a browser-like window.
+  const browser = options.isWeb ?? (typeof window !== 'undefined');
+  const demoEnabled = config.demoMode && browser;
   let demoReady = false;
   let demoBootstrap: Promise<void> | null = null;
 
@@ -39,7 +47,7 @@ export function makeHttpClient(baseUrl: string, getToken: () => Promise<string |
 
   /** Create or resume the server-side demo session once, serialized across same-origin tabs. */
   const ensureDemoSession = async (force = false) => {
-    if (!config.demoMode || typeof window === 'undefined') return;
+    if (!demoEnabled || typeof window === 'undefined') return;
     if (force) demoReady = false;
     if (demoReady) return;
     if (!demoBootstrap) {
@@ -65,7 +73,7 @@ export function makeHttpClient(baseUrl: string, getToken: () => Promise<string |
     // Keep an already-cancelled caller from starting a session bootstrap or a data request.
     if (options.signal?.aborted) throw new ApiError('Request cancelled.');
     const demoResident = path.startsWith('/api/demo/resident/');
-    const demoRequest = config.demoMode && (demoResident || (path.startsWith('/api/') && !path.startsWith('/api/demo/')));
+    const demoRequest = demoEnabled && (demoResident || (path.startsWith('/api/') && !path.startsWith('/api/demo/')));
     if (demoRequest) await ensureDemoSession();
     const controller = new AbortController();
     const abort = () => controller.abort();
@@ -73,14 +81,14 @@ export function makeHttpClient(baseUrl: string, getToken: () => Promise<string |
     const timer = setTimeout(abort, options.timeout ?? timeoutMs);
     try {
       // Demo reads use the opaque session cookie; a bearer token left by another build must not win.
-      const token = config.demoMode ? null : await getToken();
+      const token = demoEnabled ? null : await getToken();
       const requestPath = demoRequest ? residentDemoPath(path) : path;
       const headers = {
         Accept: 'application/json',
         ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(options.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : {}),
-        ...(config.demoMode ? { 'X-Haven-Demo': '1' } : {}),
+        ...(demoEnabled ? { 'X-Haven-Demo': '1' } : {}),
       };
       const send = () => fetch(`${baseUrl}${requestPath}`, {
         method: options.method ?? 'GET', signal: controller.signal, headers, credentials: 'same-origin',

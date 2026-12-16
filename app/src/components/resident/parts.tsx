@@ -51,7 +51,9 @@ export function StatusLabel({ tone, icon, children, style, testID }: { tone: Ton
 export function InlineNotice({ tone, icon, title, children, action }: { tone: Exclude<Tone, 'neutral'>; icon: IconName; title?: string; children?: React.ReactNode; action?: React.ReactNode }) {
   const { c, s } = useDash();
   return (
-    <View style={[s.notice, { backgroundColor: toneTint(c, tone), borderColor: toneColor(c, tone) }]}>
+    <View role={tone === 'critical' ? 'alert' : undefined} accessibilityRole={tone === 'critical' ? 'alert' : undefined}
+      accessibilityLiveRegion={tone === 'critical' ? 'assertive' : undefined}
+      style={[s.notice, { backgroundColor: toneTint(c, tone), borderColor: toneColor(c, tone) }]}>
       <Icon name={icon} size={18} color={toneColor(c, tone)} />
       <View style={{ flex: 1, gap: 4, minWidth: 0 }}>
         {title && <Text style={[s.noticeTitle, { color: c.text }]}>{title}</Text>}

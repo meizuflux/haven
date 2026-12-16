@@ -2,7 +2,7 @@
 import React, { useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { type } from '../../constants/theme';
-import { clock } from '../../resident/time';
+import { clock, dateTime } from '../../resident/time';
 import type { OfficialInstruction } from '../../resident/types';
 import { Icon } from './Icon';
 import { Mono, useDash } from './parts';
@@ -44,7 +44,7 @@ export function OfficialInstructionBand({ instruction }: { instruction: Official
         </View>
       </View>
       <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 4 }}>
-        <Mono>{instruction.authority} · {clock(instruction.issuedAt)}</Mono>
+        <Mono>{instruction.authority} · {dateTime(instruction.issuedAt)}</Mono>
         <Pressable accessibilityRole="button" aria-expanded={open} onPress={() => setOpen(!open)}
           style={({ pressed }) => [{ minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 4 }, pressed && { opacity: 0.7 }]}>
           <Text style={{ fontFamily: type.medium, fontSize: 15, color: c.ink, textDecorationLine: 'underline' }}>{open ? 'Hide details' : 'Details'}</Text>

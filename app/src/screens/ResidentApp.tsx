@@ -1,13 +1,13 @@
 // The resident app shell: a top bar, one pane per tab, and a bottom tab bar. On the web it is a
 // phone-width column; on a device it fills the screen.
 import React, { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Pressable, ScrollView, Text, View } from 'react-native';
+import { ActivityIndicator, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import { SetupSheet } from '../components/resident/Household';
 import { Frame, TopBar } from '../components/resident/TopBar';
 import { Icon, type IconName } from '../components/resident/Icon';
 import { ConnectionBanner } from '../components/resident/Notices';
 import { HouseholdPane, MessagesPane, PlanPane, PreparePane, UpdatesPane } from '../components/resident/Panes';
-import { Action, LinkButton, useDash } from '../components/resident/parts';
+import { Action, InlineNotice, LinkButton, useDash } from '../components/resident/parts';
 import { Composer } from '../components/resident/Updates';
 import { type } from '../constants/theme';
 import { useAuth } from '../hooks/useAuth';
@@ -36,6 +36,7 @@ export default function ResidentApp() {
 function Main() {
   const { c } = useDash();
   const ctx = useResident();
+  const auth = useAuth();
   const [tab, setTab] = useState<Tab>('plan');
   const [editing, setEditing] = useState(false);
   const [seen, setSeen] = useState<string[]>([]);
@@ -74,8 +75,9 @@ function Main() {
 
   const panes: Record<Tab, React.ReactNode> = {
     plan: (
-      <PlanPane rec={rec} household={view.household} now={view.now} updating={updating} lastChange={view.lastChange}
-        instruction={view.instruction} onEditNeeds={ready.canEditHousehold ? editNeeds : undefined} onMessage={() => setTab('messages')} onAssistance={requestAssistance} />
+      <PlanPane rec={rec} household={view.household} now={view.now} updating={updating} lastChange={view.lastChange} lastChangeAt={view.lastChangeAt}
+        instruction={view.instruction} onDismissChange={ready.clearLastChange}
+        onEditNeeds={ready.canEditHousehold ? editNeeds : undefined} onMessage={() => setTab('messages')} onAssistance={requestAssistance} />
     ),
     prepare: <PreparePane steps={steps} checked={state.checked} onToggle={ready.toggleStep} />,
     updates: <UpdatesPane broadcasts={view.broadcasts} notices={state.notices} />,
@@ -90,6 +92,11 @@ function Main() {
   return (
     <View style={{ flex: 1, backgroundColor: c.cream }}>
       <TopBar online={state.online} synced={ready.lastSync} />
+      {auth.error ? (
+        <View style={{ padding: 12 }}>
+          <InlineNotice tone="critical" icon="alert-circle">{auth.error}</InlineNotice>
+        </View>
+      ) : null}
       <View style={{ flex: 1 }}>
         {TABS.map((t) => (
           // Panes stay mounted so drafts, scroll position and the map survive tab switches.
@@ -109,15 +116,40 @@ function Main() {
 
 function TabBar({ tab, onTab, badges }: { tab: Tab; onTab: (t: Tab) => void; badges: Record<Tab, Badge> }) {
   const { c } = useDash();
+  const refs = useRef<(View | null)[]>([]);
+  useEffect(() => {
+    if (Platform.OS !== 'web') return;
+    const cleanups: (() => void)[] = [];
+    TABS.forEach((_, index) => {
+      const node = refs.current[index] as unknown as HTMLElement | null;
+      if (!node || typeof node.addEventListener !== 'function') return;
+      const onKeyDown = (event: KeyboardEvent) => {
+        let next = -1;
+        if (event.key === 'ArrowRight') next = (index + 1) % TABS.length;
+        else if (event.key === 'ArrowLeft') next = (index - 1 + TABS.length) % TABS.length;
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = TABS.length - 1;
+        if (next < 0) return;
+        event.preventDefault();
+        onTab(TABS[next]!.id);
+        (refs.current[next] as unknown as HTMLElement | null)?.focus?.();
+      };
+      node.addEventListener('keydown', onKeyDown);
+      cleanups.push(() => node.removeEventListener('keydown', onKeyDown));
+    });
+    return () => { for (const cleanup of cleanups) cleanup(); };
+  }, [onTab]);
   return (
     <View role="tablist" aria-label="Sections" style={{ flexDirection: 'row', backgroundColor: c.surface, borderTopWidth: 1, borderTopColor: c.border, paddingTop: 6, paddingBottom: 8 }}>
-      {TABS.map((t) => {
+      {TABS.map((t, index) => {
         const on = tab === t.id;
         const b = badges[t.id];
         const count = b.count ?? 0;
         const extra = count ? `, ${count} ${t.id === 'prepare' ? 'to do' : t.id === 'messages' ? 'not sent' : 'new'}` : b.dot ? ', changed' : '';
         return (
-          <Pressable key={t.id} testID={`resident-tab-${t.id}`} role="tab" accessibilityRole="tab" aria-selected={on} accessibilityState={{ selected: on }} accessibilityLabel={t.label + extra}
+          <Pressable key={t.id} ref={(node) => { refs.current[index] = node; }}
+            testID={`resident-tab-${t.id}`} role="tab" accessibilityRole="tab" aria-selected={on} accessibilityState={{ selected: on }}
+            tabIndex={on ? 0 : -1} accessibilityLabel={t.label + extra}
             onPress={() => onTab(t.id)}
             style={({ pressed }) => [{ flex: 1, minHeight: 52, alignItems: 'center', justifyContent: 'center', gap: 3 }, pressed && { opacity: 0.6 }]}>
             <View style={{ width: 56, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center', backgroundColor: on ? c.greenLight : 'transparent' }}>
@@ -140,8 +172,10 @@ function TabBar({ tab, onTab, badges }: { tab: Tab; onTab: (t: Tab) => void; bad
 
 function Status({ error, onRetry, onSignOut, isDemo }: { error: string | null; onRetry: () => void; onSignOut: () => void; isDemo: boolean }) {
   const { c, s } = useDash();
+  const auth = useAuth();
   return (
     <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 16 }}>
+      {auth.error ? <InlineNotice tone="critical" icon="alert-circle">{auth.error}</InlineNotice> : null}
       {error ? (
         <View style={[s.panel, { width: '100%' }]}>
           <Text accessibilityRole="header" style={s.h2}>Can’t load your plan</Text>
@@ -165,18 +199,23 @@ const NEW_HOUSEHOLD: Household = {
 
 function Setup({ onCreate, onSignOut, isDemo }: { onCreate: (h: Household) => Promise<void>; onSignOut: () => void; isDemo: boolean }) {
   const { c, s } = useDash();
+  const auth = useAuth();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState(NEW_HOUSEHOLD);
+  const [sheetOpen, setSheetOpen] = useState(true);
   return (
-    <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+    <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 12 }}>
+      {auth.error ? <InlineNotice tone="critical" icon="alert-circle">{auth.error}</InlineNotice> : null}
       <View style={[s.panel, { width: '100%' }]}>
         <Text accessibilityRole="header" style={s.h2}>Set up your household</Text>
         <Text style={s.body}>Tell us who’s with you and what you need to get a shelter recommendation.</Text>
         {busy && <ActivityIndicator color={c.green} />}
+        {!busy && !sheetOpen && <Action title="Set up your household" icon="edit-2" onPress={() => setSheetOpen(true)} />}
         <LinkButton title={isDemo ? 'Reset demo' : 'Sign out'} icon={isDemo ? 'rotate-cw' : 'log-out'} tone="neutral" onPress={onSignOut} />
       </View>
-      <SetupSheet visible={!busy} household={draft} error={error} onSignOut={onSignOut} isDemo={isDemo}
+      <SetupSheet visible={!busy && sheetOpen} household={draft} error={error} onSignOut={onSignOut} isDemo={isDemo}
+        onClose={() => setSheetOpen(false)}
         onSave={(h) => { setDraft(h); setBusy(true); setError(null); onCreate(h).catch((e) => { setError(e instanceof Error ? e.message : 'Something went wrong'); setBusy(false); }); }} />
     </View>
   );
