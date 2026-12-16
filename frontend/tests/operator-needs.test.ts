@@ -6,6 +6,7 @@ import {
   mobilityLabel,
   needsOf,
   petCountLabel,
+  petsPatch,
   planningNeedTags,
   triStateLabel,
   type FamilyNeeds,
@@ -81,6 +82,15 @@ test('a known pet count replaces the generic pets tag', () => {
   assert.deepEqual(tags, [])
   const counted = planningNeedTags(family({ pets: true, pet_count: 4 } as FamilyNeeds))
   assert.deepEqual(counted.map((tag) => tag.label), ['4 animals'])
+})
+
+test('re-checking pets after unchecking does not leave a known zero count', () => {
+  const unchecked = petsPatch({ pets: true, pet_count: 3 } as FamilyNeeds, false)
+  assert.deepEqual(unchecked, { pets: false, pet_count: 0 })
+  const rechecked = petsPatch({ ...({} as FamilyNeeds), ...unchecked } as FamilyNeeds, true)
+  assert.deepEqual(rechecked, { pets: true, pet_count: null })
+  const known = petsPatch({ pets: true, pet_count: 4 } as FamilyNeeds, true)
+  assert.deepEqual(known, { pets: true })
 })
 
 test('report links and actions make acknowledgement explicit', () => {

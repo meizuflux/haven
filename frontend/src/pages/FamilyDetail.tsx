@@ -5,11 +5,13 @@ import { api, ApiError } from '../api'
 import type { Family, FamilyPatch, Plan } from '../api/types'
 import { useData } from '../data'
 import { cap, fullTime } from '../lib/format'
+import { isValidCoordinate, validLocation } from '../lib/geo'
 import {
   MOBILITY_OPTIONS,
   mobilityLabel,
   needsOf,
   petCountLabel,
+  petsPatch,
   triStateLabel,
   type FamilyNeeds,
   type Mobility,
@@ -32,6 +34,7 @@ export default function FamilyDetail() {
   useEffect(() => {
     let active = true
     setFamily(null); setPlan(null); setError(null); setPlanError(null)
+    setEditing(false)
     api.getFamily(id).then((v) => { if (active) setFamily(v) }).catch((e) => { if (active) setError(errorMessage(e)) })
     api.getPlan(id)
       .then((v) => { if (active) v ? setPlan(v) : setPlanError('No plan has been generated yet.') })
@@ -42,9 +45,13 @@ export default function FamilyDetail() {
 
   const shelter = plan?.shelter ?? null
   const liveShelter = shelter ? d.shelters.find((s) => s.id === shelter.id) : undefined
+  // Follow the live shelter record when available so the route line matches the
+  // minimap marker even if the snapshot in the plan is older.
+  const destinationShelter = liveShelter ?? shelter
   const home = family?.location ?? null
-  const line: [number, number][] | null = home && shelter
-    ? [[home.latitude, home.longitude], [shelter.location.latitude, shelter.location.longitude]]
+  const line: [number, number][] | null = home && destinationShelter
+    && validLocation(home) && validLocation(destinationShelter.location)
+    ? [[home.latitude, home.longitude], [destinationShelter.location.latitude, destinationShelter.location.longitude]]
     : null
   const needs = family ? needsOf(family) : null
   const placement = plan ? placementStatus(plan.placement_status) : null
@@ -91,7 +98,14 @@ export default function FamilyDetail() {
               <p className="small muted">Unknown means the household has not told us. It is never treated as “none”.</p>
             </section>
             <div className="hx-minimap">
-              <OpsMap shelters={liveShelter ? [liveShelter] : []} home={home} line={line} fitKey={`${family.id}-${shelter?.id || 'none'}`} popups={false} zoomControl={false} />
+              <OpsMap
+                shelters={liveShelter ? [liveShelter] : []}
+                home={home}
+                line={line}
+                fitKey={`${family.id}-${destinationShelter?.id || 'none'}-${home?.latitude ?? ''}-${home?.longitude ?? ''}-${destinationShelter?.location.latitude ?? ''}-${destinationShelter?.location.longitude ?? ''}`}
+                popups={false}
+                zoomControl={false}
+              />
             </div>
           </div>
 
@@ -144,7 +158,7 @@ export default function FamilyDetail() {
             </>}
           </section>
         </div>
-        {editing && <EditFamily family={family} onClose={close} onSaved={() => { close(); setRevision((v) => v + 1); d.refresh() }} />}
+        {editing && <EditFamily key={family.id} family={family} onClose={close} onSaved={() => { close(); setRevision((v) => v + 1) }} />}
       </>}
     </div>
   )
@@ -162,10 +176,15 @@ const TRI_FIELDS: { key: TriKey; label: string; yes: string; no: string }[] = [
 ]
 
 const triValue = (value: boolean | null | undefined) => (value == null ? '' : value ? 'yes' : 'no')
+const shown = (n: number) => (Number.isFinite(n) ? n : '')
 const parseTri = (raw: string): boolean | null => (raw === '' ? null : raw === 'yes')
 
 function EditFamily({ family, onClose, onSaved }: { family: Family; onClose: () => void; onSaved: () => void }) {
-  const active = useHurricanePhase() === 'active'
+  const d = useData()
+  const phase = useHurricanePhase()
+  const active = phase === 'active'
+  const peace = phase === 'peace'
+  const statusKnown = active || peace
   const [draft, setDraft] = useState<Draft>(() => structuredClone({
     adults: family.adults,
     children: family.children,
@@ -188,6 +207,8 @@ function EditFamily({ family, onClose, onSaved }: { family: Family; onClose: () 
   async function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
     setError(null)
+    if (phase === 'unavailable') return setError('Hurricane status is unavailable. Refresh before saving changes.')
+    if (phase === null) return setError('Hurricane status is still loading. Try again in a moment.')
     if (![draft.adults, draft.children].every((n) => Number.isInteger(n) && n >= 0)) {
       return setError('Adults and children must be whole numbers of zero or more.')
     }
@@ -195,12 +216,12 @@ function EditFamily({ family, onClose, onSaved }: { family: Family; onClose: () 
     if (draft.needs.pet_count != null && (!Number.isInteger(draft.needs.pet_count) || draft.needs.pet_count < 0 || draft.needs.pet_count > 99)) {
       return setError('The number of animals must be a whole number from 0 to 99, or blank if unknown.')
     }
-    if (![draft.location.latitude, draft.location.longitude].every(Number.isFinite)) {
-      return setError('Enter a valid latitude and longitude.')
+    if (!isValidCoordinate(draft.location.latitude, draft.location.longitude)) {
+      return setError('Enter a latitude between -90 and 90 and a longitude between -180 and 180.')
     }
     setBusy(true)
     try {
-      await api.updateFamily(family.id, draft as unknown as FamilyPatch)
+      await d.mutate((client) => client.updateFamily(family.id, draft as unknown as FamilyPatch))
       onSaved()
     } catch (err) {
       setError(errorMessage(err))
@@ -212,12 +233,12 @@ function EditFamily({ family, onClose, onSaved }: { family: Family; onClose: () 
     <Modal title="Edit family profile" onClose={onClose} wide>
       <form className="hx-form" onSubmit={save}>
         <div className="hx-row">
-          <label className="hx-field"><span>Adults</span><input type="number" min="0" step="1" required value={draft.adults} onChange={(e) => setDraft((x) => ({ ...x, adults: e.target.valueAsNumber }))} /></label>
-          <label className="hx-field"><span>Children</span><input type="number" min="0" step="1" required value={draft.children} onChange={(e) => setDraft((x) => ({ ...x, children: e.target.valueAsNumber }))} /></label>
+          <label className="hx-field"><span>Adults</span><input type="number" min="0" step="1" required value={shown(draft.adults)} onChange={(e) => setDraft((x) => ({ ...x, adults: e.target.valueAsNumber }))} /></label>
+          <label className="hx-field"><span>Children</span><input type="number" min="0" step="1" required value={shown(draft.children)} onChange={(e) => setDraft((x) => ({ ...x, children: e.target.valueAsNumber }))} /></label>
         </div>
         <div className="hx-row">
-          <label className="hx-field"><span>Latitude</span><input type="number" min="-90" max="90" step="any" required value={draft.location.latitude} onChange={(e) => location({ latitude: e.target.valueAsNumber })} /></label>
-          <label className="hx-field"><span>Longitude</span><input type="number" min="-180" max="180" step="any" required value={draft.location.longitude} onChange={(e) => location({ longitude: e.target.valueAsNumber })} /></label>
+          <label className="hx-field"><span>Latitude</span><input type="number" min="-90" max="90" step="any" required value={shown(draft.location.latitude)} onChange={(e) => location({ latitude: e.target.valueAsNumber })} /></label>
+          <label className="hx-field"><span>Longitude</span><input type="number" min="-180" max="180" step="any" required value={shown(draft.location.longitude)} onChange={(e) => location({ longitude: e.target.valueAsNumber })} /></label>
         </div>
 
         <fieldset className="hx-fieldset">
@@ -235,7 +256,7 @@ function EditFamily({ family, onClose, onSaved }: { family: Family; onClose: () 
           </div>
           <div className="hx-checks">
             <label><input type="checkbox" checked={draft.resources.has_car} onChange={(e) => setDraft((x) => ({ ...x, resources: { ...x.resources, has_car: e.target.checked } }))} /> Has a car</label>
-            <label><input type="checkbox" checked={draft.needs.pets} onChange={(e) => needs({ pets: e.target.checked, ...(e.target.checked ? {} : { pet_count: 0 }) })} /> Has pets</label>
+            <label><input type="checkbox" checked={draft.needs.pets} onChange={(e) => needs(petsPatch(draft.needs, e.target.checked))} /> Has pets</label>
             <label><input type="checkbox" checked={draft.needs.immediate_medication} onChange={(e) => needs({ immediate_medication: e.target.checked })} /> Needs medication now</label>
           </div>
           <p className="small muted">Leave the animal count blank when it is unknown. Zero means none.</p>
@@ -264,12 +285,18 @@ function EditFamily({ family, onClose, onSaved }: { family: Family; onClose: () 
         <p className="small muted">
           {active
             ? 'Saving changes does not republish the live plan. Review and publish a draft from the evacuation preview.'
-            : 'Saving relevant changes recomputes plans for the hurricane.'}
+            : peace
+              ? 'Saving relevant changes recomputes plans for the hurricane.'
+              : phase === 'unavailable'
+                ? 'Hurricane status is unavailable, so saving stays disabled until a status refresh succeeds.'
+                : 'Checking hurricane status before saving is enabled.'}
         </p>
         {error && <p className="notice notice-error" role="alert">{error}</p>}
         <div className="hx-form-actions">
           <button type="button" className="btn" onClick={onClose}>Cancel</button>
-          <button className="btn btn-primary" disabled={busy}>{busy ? 'Saving…' : 'Save changes'}</button>
+          <button className="btn btn-primary" disabled={busy || !statusKnown}>
+            {busy ? 'Saving…' : phase === 'unavailable' ? 'Status unavailable' : phase === null ? 'Checking status…' : 'Save changes'}
+          </button>
         </div>
       </form>
     </Modal>

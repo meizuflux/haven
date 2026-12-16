@@ -67,7 +67,7 @@ export default function AllocationDraftPanel({
 
       {stale && (
         <p className="notice notice-error" role="alert">
-          Shelter details changed after this draft was computed. Recompute before publishing.
+          This draft is no longer current. Recompute before publishing.
         </p>
       )}
       {error && <p className="notice notice-error" role="alert">{error}</p>}

@@ -31,17 +31,33 @@ export default function Broadcasts() {
   const [templateId, setTemplateId] = useState('')
   const [reach, setReach] = useState<number | null>(null)
   const [reachError, setReachError] = useState(false)
-  const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setF((x) => ({ ...x, [k]: v }))
+  const set = <K extends keyof Draft>(k: K, v: Draft[K]) => {
+    setSent(null)
+    setF((x) => ({ ...x, [k]: v }))
+  }
   const target = f.target
+
+  // A draft and its target belong to one disaster. Reset the composer,
+  // history filter and sent notice when the incident changes.
+  useEffect(() => {
+    setF(blank)
+    setSent(null)
+    setError(null)
+    setTemplateId('')
+    setFilter('all')
+    setReach(null)
+    setReachError(false)
+  }, [d.disasterId])
 
   // ?to=<shelter id> preselects families assigned to that shelter.
   useEffect(() => {
     const to = params.get('to')
-    if (to && d.shelters.some((s) => s.id === to)) {
+    if (to && d.disasterId && d.shelters.some((s) => s.id === to && s.disaster_id === d.disasterId)) {
+      setSent(null)
       setF((x) => ({ ...x, target: { type: 'shelter', shelter_id: to } }))
       setParams({}, { replace: true })
     }
-  }, [params, d.shelters, setParams])
+  }, [params, d.shelters, d.disasterId, setParams])
 
   useEffect(() => {
     let current = true
@@ -56,7 +72,10 @@ export default function Broadcasts() {
 
   const applyTemplate = (id: string) => {
     const t = BROADCAST_TEMPLATES.find((x) => x.id === id)
-    if (t) setF((x) => ({ ...x, title: t.title, message: t.message, severity: t.severity }))
+    if (t) {
+      setSent(null)
+      setF((x) => ({ ...x, title: t.title, message: t.message, severity: t.severity }))
+    }
   }
 
   async function submit(e: FormEvent<HTMLFormElement>) {
@@ -93,7 +112,7 @@ export default function Broadcasts() {
             <h2>New broadcast</h2>
             <div className="tpl">
               <label className="sr-only" htmlFor="hx-tpl">Template</label>
-              <select id="hx-tpl" value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
+              <select id="hx-tpl" value={templateId} onChange={(e) => { setTemplateId(e.target.value); setSent(null) }}>
                 <option value="">Start from a template</option>
                 {BROADCAST_TEMPLATES.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
               </select>

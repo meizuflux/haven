@@ -102,26 +102,42 @@ export type HurricaneStatus = {
 
 export type HurricaneInitiateInput = { name?: string; category?: number }
 
-// Canonical supports plus the spellings older records and the household lane
-// emit. `step_free_access` is the household field name for the canonical
-// `wheelchair_accessible` support; `wheelchair` is its legacy short name.
+// Canonical supports, matching the backend OpenAPI contract.
 export type Requirement =
   | 'medication'
   | 'medical_staff'
   | 'wheelchair_accessible'
-  | 'step_free_access'
-  | 'equipment_power'
-  | 'refrigeration'
-  | 'pickup_required'
   | 'pets'
   | 'child_friendly'
   | 'special_care'
-  | 'wheelchair'
+  | 'accessible_spaces'
+  | 'powered_spaces'
+  | 'refrigerated_spaces'
+  | 'pet_spaces'
+
+export type PlacementOutcomes = Partial<Record<PlacementStatus, number>>
+export type ResourceDeficitMap = Record<string, number | null | undefined>
 
 export type Destination = {
   shelter_id: string | null
   distance_km: number | null
   unmet: Requirement[]
+  placement_status?: PlacementStatus | null
+  reasons?: string[]
+}
+
+export type SolverStage = {
+  objective: string
+  status: string
+  value?: number | null
+  bound?: number | null
+}
+
+export type SolverDiagnostics = {
+  profile: string
+  status: string
+  elapsed_seconds: number
+  stages: SolverStage[]
 }
 
 export type EvacuationShelterMetrics = {
@@ -154,6 +170,9 @@ export type EvacuationMetrics = {
     no_car_mean_km: number | null
   }
   shelters: EvacuationShelterMetrics[]
+  placement_outcomes?: PlacementOutcomes | null
+  placement_reasons?: Record<string, number | null | undefined> | null
+  resource_deficits?: ResourceDeficitMap | null
 }
 
 export type EvacuationHousehold = {
@@ -172,4 +191,5 @@ export type EvacuationPreview = {
   households: EvacuationHousehold[]
   naive: EvacuationMetrics
   personalized: EvacuationMetrics
+  diagnostics?: SolverDiagnostics | null
 }

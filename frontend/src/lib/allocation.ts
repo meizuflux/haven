@@ -1,4 +1,4 @@
-import type { EvacuationPreview } from '../api/types'
+import type { EvacuationPreview, SolverDiagnostics, SolverStage } from '../api/types'
 
 // Allocation drafts and solver diagnostics are additive API fields from issues
 // #08 and #19. The generated schema does not know them yet, so the dashboard
@@ -17,21 +17,8 @@ export type AllocationDraft = {
   mean_km_delta: number | null
 }
 
-export type SolverStage = {
-  objective: string
-  status: string
-  value?: number | null
-  bound?: number | null
-}
-
-export type SolverDiagnostics = {
-  profile: string
-  status: string
-  elapsed_seconds: number
-  stages: SolverStage[]
-}
-
-export type PreviewWithDiagnostics = EvacuationPreview & { diagnostics?: SolverDiagnostics }
+export type { SolverDiagnostics, SolverStage }
+export type PreviewWithDiagnostics = EvacuationPreview
 
 const e = encodeURIComponent
 
@@ -98,3 +85,15 @@ export function kmDelta(value: number | null | undefined): string {
 }
 
 export const moveCount = (moves: AllocationMove[]) => moves.length
+
+/** Backend conflict code for a draft whose revisions/inputs are out of date. */
+export const STALE_DRAFT_CODE = 'allocation_draft_stale'
+
+/**
+ * Only the stale-draft conflict invalidates a draft. Other 409 conflicts (for
+ * example an operation that is no longer active) must be reported as-is.
+ */
+export function isStaleDraftConflict(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  return (error as { code?: unknown }).code === STALE_DRAFT_CODE
+}

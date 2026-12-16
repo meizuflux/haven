@@ -134,6 +134,21 @@ function computeLit(m: Model, filter: EvacFilter, focusFamilyId: string | null):
 
 const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2)
 
+function roundedRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, radius: number) {
+  ctx.beginPath()
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(x, y, w, h, radius)
+    return
+  }
+  const r = Math.min(radius, w / 2, h / 2)
+  ctx.moveTo(x + r, y)
+  ctx.arcTo(x + w, y, x + w, y + h, r)
+  ctx.arcTo(x + w, y + h, x, y + h, r)
+  ctx.arcTo(x, y + h, x, y, r)
+  ctx.arcTo(x, y, x + w, y, r)
+  ctx.closePath()
+}
+
 export default function EvacCanvas({ households, pins, algo, phase, onDone, filter, focusFamilyId = null }: {
   households: EvacuationHousehold[]
   pins: EvacPin[]
@@ -280,7 +295,8 @@ export default function EvacCanvas({ households, pins, algo, phase, onDone, filt
           ctx.font = '700 11px "Public Sans", system-ui, sans-serif'
           const tw = ctx.measureText(label).width + 14
           ctx.fillStyle = '#f2615e'
-          ctx.beginPath(); ctx.roundRect(pt.x - tw / 2, pt.y - 46, tw, 18, 5); ctx.fill()
+          roundedRect(ctx, pt.x - tw / 2, pt.y - 46, tw, 18, 5)
+          ctx.fill()
           ctx.fillStyle = '#fff'
           ctx.fillText(label, pt.x, pt.y - 37)
         }

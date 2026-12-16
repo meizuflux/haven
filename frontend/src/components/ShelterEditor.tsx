@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react'
 import type { ResourceAvailability, ResourceKey, ShelterInput } from '../api/types'
 import { AVAILABILITY, MEDICAL_STAFF, RESOURCE_KEYS, SHELTER_STATUSES } from '../lib/constants'
 import { cap } from '../lib/format'
+import { isValidCoordinate } from '../lib/geo'
 import { errorMessage } from '../lib/ops'
 import { Seg } from './ui'
 
@@ -26,13 +27,20 @@ export default function ShelterEditor({ draft, setDraft, isNew, onCancel, onSave
   const setCapability = <K extends keyof Capabilities>(k: K, v: Capabilities[K]) => setDraft((d) => ({ ...d, capabilities: { ...d.capabilities, [k]: v } }))
   const setResource = (k: ResourceKey, v: ResourceAvailability) => setDraft((d) => ({ ...d, resources: { ...d.resources, [k]: v } }))
   const staff = draft.capabilities.medical_staff ?? []
+  const staffRoles = [...MEDICAL_STAFF, ...Array.from(new Set(staff.filter((role) => !(MEDICAL_STAFF as readonly string[]).includes(role))))]
   const toggleStaff = (role: string) => setCapability('medical_staff', staff.includes(role) ? staff.filter((r) => r !== role) : [...staff, role])
 
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
     const { total_people: total, available_people: avail } = draft.capacity
+    const { latitude, longitude } = draft.location
     if (!draft.name.trim() || !draft.address.trim()) return setError('Add a name and an address.')
-    if (!(total >= 0) || !(avail >= 0)) return setError('Capacity must be zero or more.')
+    if (!isValidCoordinate(latitude, longitude)) {
+      return setError('Enter a latitude between -90 and 90 and a longitude between -180 and 180.')
+    }
+    if (!Number.isFinite(total) || !Number.isFinite(avail) || total < 0 || avail < 0) {
+      return setError('Capacity must be zero or more.')
+    }
     if (avail > total) return setError('Spaces free cannot be more than total capacity.')
     setBusy(true)
     setError(null)
@@ -86,7 +94,7 @@ export default function ShelterEditor({ draft, setDraft, isNew, onCancel, onSave
         </div>
         <div className="hx-field"><span>Medical staff on site</span>
           <div className="chips">
-            {MEDICAL_STAFF.map((r) => <button type="button" key={r} className="chip" aria-pressed={staff.includes(r)} onClick={() => toggleStaff(r)}>{cap(r)}</button>)}
+            {staffRoles.map((r) => <button type="button" key={r} className="chip" aria-pressed={staff.includes(r)} onClick={() => toggleStaff(r)}>{cap(r.replace(/_/g, ' '))}</button>)}
           </div>
         </div>
         <label className="hx-field"><span>Special care notes</span><textarea rows={2} value={draft.capabilities.special_care_notes || ''} onChange={(e) => setCapability('special_care_notes', e.target.value)} placeholder="For example, can refrigerate insulin" /></label>

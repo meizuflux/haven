@@ -5,6 +5,7 @@ import {
   allocationPublishPath,
   diagnosticsColumns,
   formatSeconds,
+  isStaleDraftConflict,
   kmDelta,
   solverStatusLabel,
   solverStatusTone,
@@ -49,4 +50,12 @@ test('runtime and travel deltas are labelled without inventing values', () => {
   assert.equal(kmDelta(0), 'No change')
   assert.equal(kmDelta(1.24), '+1.2 km')
   assert.equal(kmDelta(-1.24), '−1.2 km')
+})
+
+test('only the backend stale-draft conflict marks a draft stale', () => {
+  assert.equal(isStaleDraftConflict({ code: 'allocation_draft_stale', status: 409 }), true)
+  assert.equal(isStaleDraftConflict({ code: 'allocation_inactive', status: 409 }), false)
+  assert.equal(isStaleDraftConflict({ code: 'stale_revision', status: 409 }), false)
+  assert.equal(isStaleDraftConflict(new Error('conflict')), false)
+  assert.equal(isStaleDraftConflict(null), false)
 })

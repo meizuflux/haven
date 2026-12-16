@@ -14,7 +14,9 @@ const PAGE_SIZE = 50
 
 export default function Families() {
   const d = useData()
-  const active = useHurricanePhase() === 'active'
+  const phase = useHurricanePhase()
+  const active = phase === 'active'
+  const peace = phase === 'peace'
   const [offset, setOffset] = useState(0)
   const [page, setPage] = useState<FamilyPage | null>(null)
   const [plans, setPlans] = useState<Record<string, PlanSummary>>({})
@@ -50,7 +52,7 @@ export default function Families() {
 
   const recompute = useCallback(async () => {
     const family = page?.families[0]
-    if (!family || !confirm('Recompute plans for every family in this hurricane? Assignments may change.')) return
+    if (phase !== 'peace' || !family || !confirm('Recompute plans for every family in this hurricane? Assignments may change.')) return
     setBusy(true); setError(null); setNotice(null)
     try {
       await d.mutate((client) => client.generatePlan(family.id))
@@ -61,7 +63,7 @@ export default function Families() {
     } finally {
       setBusy(false)
     }
-  }, [d, page])
+  }, [d, page, phase])
 
   return (
     <div className="hx-page">
@@ -69,13 +71,17 @@ export default function Families() {
         title="Families"
         sub={active
           ? 'Households in this hurricane and the shelter each one is planned for. The published plan changes only when a reviewed draft is published from the evacuation preview.'
-          : 'Households in this hurricane and the shelter each one is assigned to. Profile and shelter changes recompute plans automatically.'}
+          : peace
+            ? 'Households in this hurricane and the shelter each one is assigned to. Profile and shelter changes recompute plans automatically.'
+            : phase === 'unavailable'
+              ? 'Hurricane status is unavailable, so plan actions stay disabled until a status refresh succeeds.'
+              : 'Checking hurricane status…'}
       >
         {active ? (
           <Link className="btn btn-primary" to="/evacuation-preview">
             Review draft changes <ArrowRight size={14} />
           </Link>
-        ) : (
+        ) : peace ? (
           <button
             className="btn btn-primary"
             disabled={!page?.families.length || busy}
@@ -83,8 +89,15 @@ export default function Families() {
           >
             <RefreshCw size={14} /> {busy ? 'Recomputing…' : 'Recompute all plans'}
           </button>
+        ) : (
+          <button className="btn btn-primary" disabled>
+            <RefreshCw size={14} /> {phase === 'unavailable' ? 'Status unavailable' : 'Checking status…'}
+          </button>
         )}
       </Head>
+      {phase === 'unavailable' && (
+        <p className="notice notice-error" role="alert">Hurricane status could not be loaded. Plan actions stay disabled until a status refresh succeeds.</p>
+      )}
       {notice && <p className="notice notice-ok" role="status">{notice}</p>}
       {error && <p className="notice notice-error" role="alert">{error}</p>}
       {planError && <p className="notice notice-error" role="alert">Plans could not be loaded: {planError}</p>}

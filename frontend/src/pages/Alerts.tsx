@@ -33,8 +33,7 @@ export default function Alerts() {
         {d.errors.alerts ? <p className="notice notice-error" style={{ margin: 16 }}>Alerts could not be loaded.</p>
           : !d.alerts ? <Empty>Loading alerts…</Empty>
             : <>
-              <ul className="hx-alerts">
-                {alerts.length === 0 && <Empty>No alerts match this filter.</Empty>}
+              {alerts.length === 0 ? <Empty>No alerts match this filter.</Empty> : <ul className="hx-alerts">
                 {alerts.slice(current * PAGE_SIZE, (current + 1) * PAGE_SIZE).map((a) => {
                   const Icon = ICONS[a.severity] || Info
                   const where = shelterName(a.shelter_id)
@@ -56,7 +55,7 @@ export default function Alerts() {
                     </li>
                   )
                 })}
-              </ul>
+              </ul>}
               {(d.alerts.total > all.length || alerts.length > PAGE_SIZE) && (
                 <div className="hx-pager">
                   <span>{d.alerts.total > all.length ? `Filters apply to the first ${all.length} of ${d.alerts.total} alerts, ordered by severity and recency.` : `${alerts.length} alerts`}</span>

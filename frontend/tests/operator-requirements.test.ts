@@ -12,46 +12,68 @@ import {
 import { PLACEMENT_LABEL, PLACEMENT_TONE, isConfirmedPlacement, placementStatus } from '../src/lib/ops'
 
 const metrics = (needs: EvacuationMetrics['needs']): EvacuationMetrics => ({ needs } as EvacuationMetrics)
-const destination = (unmet: Requirement[]): Destination => ({ shelter_id: 's1', distance_km: 1, unmet })
+const needs = (items: { requirement: string; households: number; unmet_households: number }[]): EvacuationMetrics =>
+  metrics(items as unknown as EvacuationMetrics['needs'])
+const destination = (unmet: string[]): Destination => ({ shelter_id: 's1', distance_km: 1, unmet: unmet as Requirement[] })
 
-test('new supports are listed in the comparison and miss obvious labels', () => {
-  for (const requirement of ['equipment_power', 'refrigeration', 'pickup_required'] as Requirement[]) {
+test('all ten backend supports are listed with readable labels', () => {
+  const expected: Requirement[] = [
+    'accessible_spaces',
+    'child_friendly',
+    'medical_staff',
+    'medication',
+    'pet_spaces',
+    'pets',
+    'powered_spaces',
+    'refrigerated_spaces',
+    'special_care',
+    'wheelchair_accessible',
+  ]
+  assert.equal(REQUIREMENTS.length, 10)
+  for (const requirement of expected) {
     assert.ok(REQUIREMENTS.includes(requirement), requirement)
     assert.doesNotMatch(requirementLabel(requirement), /_/)
     assert.doesNotMatch(unmetLabel(requirement), /_/)
   }
+  assert.deepEqual([...REQUIREMENTS].sort(), expected)
 })
 
-test('step_free_access and legacy wheelchair are folded onto wheelchair_accessible', () => {
+test('legacy spellings are folded onto canonical backend supports', () => {
   assert.equal(canonicalRequirement('step_free_access'), 'wheelchair_accessible')
   assert.equal(canonicalRequirement('wheelchair'), 'wheelchair_accessible')
-  assert.equal(canonicalRequirement('refrigeration'), 'refrigeration')
+  assert.equal(canonicalRequirement('equipment_power'), 'powered_spaces')
+  assert.equal(canonicalRequirement('refrigeration'), 'refrigerated_spaces')
+  assert.equal(canonicalRequirement('accessible_spaces'), 'accessible_spaces')
   assert.equal(requirementLabel('step_free_access'), 'Step-free / wheelchair access')
   assert.equal(unmetLabel('wheelchair'), 'No step-free access')
   assert.equal(unmetLabel('future_support'), 'No future support')
 })
 
 test('metrics with an alias present do not double count the canonical support', () => {
-  const totals = needTotals(metrics([
+  const totals = needTotals(needs([
     { requirement: 'wheelchair_accessible', households: 12, unmet_households: 3 },
     { requirement: 'step_free_access', households: 12, unmet_households: 3 },
-    { requirement: 'equipment_power', households: 4, unmet_households: 1 },
+    { requirement: 'powered_spaces', households: 4, unmet_households: 1 },
   ]))
   assert.deepEqual(totals.get('wheelchair_accessible'), { households: 12, unmet_households: 3 })
-  assert.equal(totals.has('step_free_access'), false)
-  assert.deepEqual(totals.get('equipment_power'), { households: 4, unmet_households: 1 })
+  assert.equal(totals.has('step_free_access' as Requirement), false)
+  assert.deepEqual(totals.get('powered_spaces'), { households: 4, unmet_households: 1 })
 })
 
 test('an alias-only preview still produces the canonical total', () => {
-  const totals = needTotals(metrics([
+  const totals = needTotals(needs([
     { requirement: 'step_free_access', households: 7, unmet_households: 2 },
+    { requirement: 'refrigeration', households: 3, unmet_households: 1 },
   ]))
   assert.deepEqual(totals.get('wheelchair_accessible'), { households: 7, unmet_households: 2 })
+  assert.deepEqual(totals.get('refrigerated_spaces'), { households: 3, unmet_households: 1 })
 })
 
 test('map and row filters match aliases of the selected support', () => {
   assert.equal(hasUnmet(destination(['step_free_access']), 'wheelchair_accessible'), true)
   assert.equal(hasUnmet(destination(['wheelchair']), 'wheelchair_accessible'), true)
+  assert.equal(hasUnmet(destination(['accessible_spaces']), 'accessible_spaces'), true)
+  assert.equal(hasUnmet(destination(['equipment_power']), 'powered_spaces'), true)
   assert.equal(hasUnmet(destination(['medication']), 'wheelchair_accessible'), false)
   assert.equal(hasUnmet(destination([]), 'any'), false)
   assert.equal(hasUnmet(destination(['pets']), 'any'), true)

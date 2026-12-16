@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { MapPin, X } from 'lucide-react'
 import type { ReportType } from '../api/types'
@@ -26,13 +26,23 @@ export default function FamilyReports() {
   // current status filter, so an acknowledged report stays reachable.
   const shown = focusedId ? reports.filter((r) => r.id === focusedId) : filtered
   const focused = focusedId ? shown[0] : undefined
+  const focusedApplied = useRef<string | null>(null)
 
   useEffect(() => {
-    if (!focusedId || !focused) return
+    if (!focusedId) {
+      focusedApplied.current = null
+      return
+    }
+    if (!focused) return
+    // Polls replace the report objects every 12 s. Scroll and focus only once
+    // per deep link so a background refresh never steals focus or scroll.
+    const key = `${d.disasterId}:${focusedId}`
+    if (focusedApplied.current === key) return
+    focusedApplied.current = key
     const node = document.getElementById(`hx-report-${focusedId}`)
     node?.scrollIntoView({ block: 'center' })
     node?.focus({ preventScroll: true })
-  }, [focusedId, focused, shown.length])
+  }, [d.disasterId, focusedId, focused])
 
   const clearFocus = () => setParams({}, { replace: true })
 

@@ -58,7 +58,7 @@ export default function Landing() {
         </nav>
       </header>
 
-      <main id="main">
+      <main id="main" tabIndex={-1}>
         <section className="lp-hero" aria-labelledby="lp-title">
           <div className="lp-copy">
             <p className="lp-eyebrow"><span aria-hidden="true" /> Hurricane evacuation planning</p>
@@ -122,7 +122,7 @@ export default function Landing() {
                       : '—'}</b>
                   </div>
                   <div className="lp-data-row">
-                    <span>Quantified resource deficits</span>
+                    <span>Quantified resource deficits (Haven, units not households)</span>
                     <b>{summary ? summary.deficitsHaven : '—'}</b>
                   </div>
                   <div className="lp-data-row">

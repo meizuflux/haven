@@ -170,16 +170,18 @@ export function DataProvider({ children }: { children: ReactNode }) {
     return () => clearInterval(t)
   }, [disasterId, ready, refresh])
 
-  // Run a mutation, then refresh everything so derived views stay consistent.
+  // Run a mutation, then refresh everything before resolving so callers and
+  // navigation immediately see the updated state.
   const mutate = useCallback(
     async <T,>(fn: (client: LiveApi, disasterId: string) => Promise<T>): Promise<T> => {
       try {
-        return await fn(api, current.current as string)
+        const result = await fn(api, current.current as string)
+        await refresh()
+        return result
       } catch (e) {
         if (e instanceof ApiError && e.status === 401) expire()
+        await refresh()
         throw e
-      } finally {
-        refresh()
       }
     },
     [refresh, expire],

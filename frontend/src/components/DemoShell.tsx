@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { ArrowLeft, ExternalLink, LayoutDashboard, RotateCcw, Smartphone } from 'lucide-react'
 import { resetDemoSession } from '../api/live'
@@ -15,10 +15,18 @@ const RESIDENT_URL = (import.meta.env.VITE_RESIDENT_URL as string | undefined) |
 
 const RESET_EVENT = 'haven:demo-reset'
 
+const TABS: { view: DemoView; label: string; path: string }[] = [
+  { view: 'operator', label: 'Operator dashboard', path: '/demo/operator' },
+  { view: 'resident', label: 'Resident view', path: '/demo/resident' },
+]
+
 export default function DemoShell({ view }: { view: DemoView }) {
   const navigate = useNavigate()
   const dashboard = useRef<HTMLIFrameElement>(null)
   const resident = useRef<HTMLIFrameElement>(null)
+  const tabRefs = useRef<Record<DemoView, HTMLButtonElement | null>>({ operator: null, resident: null })
+  const modalRef = useRef<HTMLDivElement>(null)
+  const restoreFocus = useRef<HTMLElement | null>(null)
   const [residentMounted, setResidentMounted] = useState(view === 'resident')
   const [dashboardReady, setDashboardReady] = useState(false)
   const [residentReady, setResidentReady] = useState(false)
@@ -31,14 +39,65 @@ export default function DemoShell({ view }: { view: DemoView }) {
     document.title = view === 'resident' ? 'Haven — Resident demo' : 'Haven — Operator demo'
   }, [view])
 
+  const switchView = (next: DemoView) => {
+    navigate(next === 'operator' ? '/demo/operator' : '/demo/resident')
+    requestAnimationFrame(() => tabRefs.current[next]?.focus())
+  }
+
+  const onTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex: number | null = null
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') nextIndex = (index + 1) % TABS.length
+    else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') nextIndex = (index - 1 + TABS.length) % TABS.length
+    else if (event.key === 'Home') nextIndex = 0
+    else if (event.key === 'End') nextIndex = TABS.length - 1
+    if (nextIndex == null) return
+    event.preventDefault()
+    const next = TABS[nextIndex].view
+    navigate(TABS[nextIndex].path)
+    requestAnimationFrame(() => tabRefs.current[next]?.focus())
+  }
+
   useEffect(() => {
-    if (!confirmingReset) return
+    if (!confirmingReset) {
+      if (!resetting) {
+        const target = restoreFocus.current
+        restoreFocus.current = null
+        if (target?.isConnected) requestAnimationFrame(() => target.focus())
+      }
+      return
+    }
+    const modal = modalRef.current
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setConfirmingReset(false)
+      if (event.key === 'Escape') {
+        setConfirmingReset(false)
+        return
+      }
+      if (event.key === 'Tab' && modal) {
+        const focusable = Array.from(
+          modal.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'),
+        ).filter((node) => !node.hasAttribute('disabled'))
+        if (!focusable.length) return
+        const first = focusable[0]
+        const last = focusable[focusable.length - 1]
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault()
+          last.focus()
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault()
+          first.focus()
+        }
+      }
     }
     document.addEventListener('keydown', onKey)
+    modal?.querySelector<HTMLElement>('.ds-modal-cancel, button')?.focus()
     return () => document.removeEventListener('keydown', onKey)
-  }, [confirmingReset])
+  }, [confirmingReset, resetting])
+
+  const openReset = () => {
+    restoreFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setResetError(null)
+    setConfirmingReset(true)
+  }
 
   const reset = useCallback(async () => {
     setConfirmingReset(false)
@@ -51,6 +110,7 @@ export default function DemoShell({ view }: { view: DemoView }) {
     } catch (error) {
       setResetError(error instanceof Error ? error.message : 'Could not reset the demo session.')
       setResetting(false)
+      setConfirmingReset(true)
       return
     }
 
@@ -86,40 +146,57 @@ export default function DemoShell({ view }: { view: DemoView }) {
         </Link>
 
         <div className="ds-switch" role="tablist" aria-label="Demo view">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={view === 'operator'}
-            className={view === 'operator' ? 'on' : ''}
-            onClick={() => navigate('/demo/operator')}
-          >
-            <LayoutDashboard size={16} aria-hidden="true" />
-            <span>Operator dashboard</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={view === 'resident'}
-            className={view === 'resident' ? 'on' : ''}
-            onClick={() => navigate('/demo/resident')}
-          >
-            <Smartphone size={16} aria-hidden="true" />
-            <span>Resident view</span>
-          </button>
+          {TABS.map((tab, index) => {
+            const selected = view === tab.view
+            const Icon = tab.view === 'operator' ? LayoutDashboard : Smartphone
+            return (
+              <button
+                key={tab.view}
+                type="button"
+                role="tab"
+                id={`ds-tab-${tab.view}`}
+                aria-selected={selected}
+                aria-controls={`ds-panel-${tab.view}`}
+                tabIndex={selected ? 0 : -1}
+                className={selected ? 'on' : ''}
+                ref={(node) => { tabRefs.current[tab.view] = node }}
+                onKeyDown={(event) => onTabKeyDown(event, index)}
+                onClick={() => switchView(tab.view)}
+              >
+                <Icon size={16} aria-hidden="true" />
+                <span>{tab.label}</span>
+              </button>
+            )
+          })}
         </div>
 
         <div className="ds-actions">
-          <button className="ds-reset" type="button" onClick={() => { setResetError(null); setConfirmingReset(true) }} disabled={resetting}>
-            <RotateCcw size={14} aria-hidden="true" /> {resetting ? 'Resetting…' : 'Reset demo'}
+          <button
+            className="ds-reset"
+            type="button"
+            onClick={openReset}
+            disabled={resetting}
+            aria-label={resetting ? 'Resetting demo' : 'Reset demo'}
+          >
+            <RotateCcw size={14} aria-hidden="true" /> <span>{resetting ? 'Resetting…' : 'Reset demo'}</span>
           </button>
-          <Link className="ds-exit" to="/">
+          <Link className="ds-exit" to="/" aria-label="Exit demo">
             <ArrowLeft size={14} aria-hidden="true" /> <span>Exit</span>
           </Link>
         </div>
       </header>
 
       <main className={`ds-stage is-${view}`}>
-        <div className="ds-operator" hidden={view !== 'operator'}>
+        {resetError && !confirmingReset && (
+          <p className="ds-alert" role="alert">{resetError}</p>
+        )}
+        <div
+          className="ds-operator"
+          id="ds-panel-operator"
+          role="tabpanel"
+          aria-labelledby="ds-tab-operator"
+          hidden={view !== 'operator'}
+        >
           <iframe
             ref={dashboard}
             title="Haven operator dashboard"
@@ -129,7 +206,13 @@ export default function DemoShell({ view }: { view: DemoView }) {
           {!dashboardReady && <div className="ds-loading" role="status">Loading the operator dashboard…</div>}
         </div>
 
-        <div className="ds-resident" hidden={view !== 'resident'}>
+        <div
+          className="ds-resident"
+          id="ds-panel-resident"
+          role="tabpanel"
+          aria-labelledby="ds-tab-resident"
+          hidden={view !== 'resident'}
+        >
           <section className="ds-resident-copy" aria-labelledby="ds-resident-title">
             <p className="ds-kicker"><span aria-hidden="true" /> Resident experience</p>
             <h1 id="ds-resident-title">The household view</h1>
@@ -175,12 +258,12 @@ export default function DemoShell({ view }: { view: DemoView }) {
 
       {confirmingReset && (
         <div className="ds-modal-back" onMouseDown={(e) => e.target === e.currentTarget && setConfirmingReset(false)}>
-          <div className="ds-modal" role="dialog" aria-modal="true" aria-labelledby="ds-reset-title" aria-describedby="ds-reset-body">
+          <div className="ds-modal" role="dialog" aria-modal="true" aria-labelledby="ds-reset-title" aria-describedby="ds-reset-body" ref={modalRef} tabIndex={-1}>
             <h2 id="ds-reset-title">Restart the demo?</h2>
             <p id="ds-reset-body">This restores your temporary demo copy on the server and returns both views to the starting scenario. Other browser profiles are not affected.</p>
             {resetError && <p className="notice notice-error" role="alert">{resetError}</p>}
             <div className="ds-modal-actions">
-              <button className="ds-modal-cancel" type="button" autoFocus onClick={() => setConfirmingReset(false)}>Cancel</button>
+              <button className="ds-modal-cancel" type="button" onClick={() => setConfirmingReset(false)}>Cancel</button>
               <button className="ds-modal-confirm" type="button" onClick={reset}><RotateCcw size={14} aria-hidden="true" /> Restart demo</button>
             </div>
           </div>

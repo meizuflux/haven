@@ -22,11 +22,12 @@ import {
 import {
   allocationDraftPath,
   allocationPublishPath,
+  isStaleDraftConflict,
   kmDelta,
   type AllocationDraft,
   type PreviewWithDiagnostics,
 } from '../lib/allocation'
-import { errorMessage } from '../lib/ops'
+import { errorMessage, placementStatus, PLACEMENT_LABEL, PLACEMENT_TONE } from '../lib/ops'
 import '../components/operator.css'
 
 // The allocation draft/publish endpoints are additive and not part of the
@@ -62,7 +63,7 @@ function travelDelta(n: number | null, p: number | null): Row['delta'] {
   return { text: `${d > 0 ? '+' : '−'}${Math.abs(d).toFixed(1)} km`, tone: 't-muted' }
 }
 
-function buildRows(naive: EvacuationMetrics, pers: EvacuationMetrics): Row[] {
+export function buildRows(naive: EvacuationMetrics, pers: EvacuationMetrics): Row[] {
   const rows: Row[] = [{
     key: 'any', label: COMPATIBILITY_MISMATCH_LABEL, filter: 'any',
     naive: naive.unmet_households.toLocaleString(), personalized: pers.unmet_households.toLocaleString(),
@@ -73,8 +74,7 @@ function buildRows(naive: EvacuationMetrics, pers: EvacuationMetrics): Row[] {
   for (const r of REQUIREMENTS) {
     const nn = naiveNeeds.get(r)
     const pn = persNeeds.get(r)
-    const total = nn?.households ?? pn?.households ?? 0
-    if (!total) continue
+    const total = Math.max(nn?.households ?? 0, pn?.households ?? 0)
     rows.push({
       key: r, label: unmetLabel(r), filter: r,
       naive: `${nn?.unmet_households ?? 0} / ${total}`, personalized: `${pn?.unmet_households ?? 0} / ${total}`,
@@ -102,7 +102,8 @@ export default function EvacuationPreview() {
   const phase = useHurricanePhase()
   const location = useLocation()
   const { preview: rawPreview, loading, error, reload } = useEvacuationPreview(d.disasterId)
-  const preview = rawPreview as PreviewWithDiagnostics | null
+  // Never render a preview that belongs to the previous disaster during a switch.
+  const preview = rawPreview && rawPreview.disaster_id === d.disasterId ? (rawPreview as PreviewWithDiagnostics) : null
   const [algo, setAlgo] = useState<Algo>(() => (phase === 'active' ? 'personalized' : 'naive'))
   const [run, setRun] = useState<EvacPhase>('ready')
   const [filter, setFilter] = useState<EvacFilter>(null)
@@ -114,6 +115,29 @@ export default function EvacuationPreview() {
   const [published, setPublished] = useState<string | null>(null)
   const previousPhase = useRef(phase)
   const draftShelterSignature = useRef<string | null>(null)
+  const disasterRef = useRef(d.disasterId)
+  disasterRef.current = d.disasterId
+  const lastDisaster = useRef(d.disasterId)
+  const draftSeq = useRef(0)
+  const publishSeq = useRef(0)
+
+  // Drafts, filters, run state, and published notices are all scoped to one
+  // disaster; clear them and invalidate in-flight draft requests on a switch.
+  useEffect(() => {
+    if (lastDisaster.current === d.disasterId) return
+    lastDisaster.current = d.disasterId
+    draftSeq.current += 1
+    publishSeq.current += 1
+    setRun('ready')
+    setFilter(null)
+    setFocusFamilyId(null)
+    setDraft(null)
+    setDraftBusy(false)
+    setDraftError(null)
+    setDraftStale(false)
+    setPublished(null)
+    draftShelterSignature.current = null
+  }, [d.disasterId])
 
   const households = preview?.households
   const extraPoints = useMemo(() => (households ?? []).map((h): [number, number] => [h.location.latitude, h.location.longitude]), [households])
@@ -216,35 +240,44 @@ export default function EvacuationPreview() {
   const shelterName = (id: string | null) => (id ? d.shelters.find((s) => s.id === id)?.name ?? id : 'Unassigned')
 
   const createDraft = async () => {
-    if (!d.disasterId) return
+    const disasterId = d.disasterId
+    if (!disasterId) return
+    const mine = ++draftSeq.current
     setDraftBusy(true)
     setDraftError(null)
     setPublished(null)
     try {
-      const next = await request<AllocationDraft>('POST', allocationDraftPath(d.disasterId))
+      const next = await request<AllocationDraft>('POST', allocationDraftPath(disasterId))
+      if (mine !== draftSeq.current || disasterRef.current !== disasterId) return
       setDraft(next)
       setDraftStale(false)
       draftShelterSignature.current = shelterSignature
     } catch (e) {
+      if (mine !== draftSeq.current || disasterRef.current !== disasterId) return
       setDraftError(errorMessage(e))
     } finally {
-      setDraftBusy(false)
+      if (mine === draftSeq.current && disasterRef.current === disasterId) setDraftBusy(false)
     }
   }
 
   const publishDraft = async () => {
-    if (!d.disasterId || !draft) return
+    const disasterId = d.disasterId
+    if (!disasterId || !draft) return
     const revision = draft.revision
+    const mine = ++publishSeq.current
+    const draftAtStart = draftSeq.current
     setDraftBusy(true)
     setDraftError(null)
     try {
-      await request<{ published: boolean }>('POST', allocationPublishPath(d.disasterId), { revision })
+      await request<{ published: boolean }>('POST', allocationPublishPath(disasterId), { revision })
     } catch (e) {
+      if (mine !== publishSeq.current || disasterRef.current !== disasterId) return
       setDraftError(errorMessage(e))
-      if (e instanceof ApiError && (e.status === 409 || e.code === 'stale_revision')) setDraftStale(true)
+      if (e instanceof ApiError && isStaleDraftConflict(e)) setDraftStale(true)
       setDraftBusy(false)
       return
     }
+    if (mine !== publishSeq.current || draftAtStart !== draftSeq.current || disasterRef.current !== disasterId) return
     setDraft(null)
     setDraftStale(false)
     setPublished(revision)
@@ -272,6 +305,7 @@ export default function EvacuationPreview() {
               ? <button className="btn" onClick={() => setRun('running')}><Play size={13} /> Replay preview</button>
               : <button className="btn btn-primary" onClick={() => setRun('running')} disabled={!preview || run === 'running'}><Play size={13} /> {run === 'running' ? 'Running…' : 'Run preview'}</button>}
             {phase === 'peace' && <span className="small muted">Issue the evacuation order from the dashboard header.</span>}
+            {phase === null && <span className="small muted" role="status">Checking hurricane status…</span>}
           </div>
           {phase === 'unavailable' && (
             <span className="small" style={{ color: 'var(--red)' }} role="alert">Hurricane status unavailable; the order action stays disabled until a status refresh succeeds.</span>
@@ -288,7 +322,11 @@ export default function EvacuationPreview() {
         </div>
         {!preview && (
           <div className="hx-float hx-banner" role={error ? 'alert' : 'status'} style={{ top: 96, color: 'var(--text)', background: 'var(--glass)', borderColor: 'var(--line)' }}>
-            {error ? `Preview could not be loaded: ${error}` : 'Computing evacuation preview…'}
+            {error
+              ? `Preview could not be loaded: ${error}`
+              : !d.disasterId
+                ? 'No hurricane selected.'
+                : 'Loading evacuation preview…'}
           </div>
         )}
       </div>
@@ -300,15 +338,27 @@ export default function EvacuationPreview() {
             <button className="btn btn-sm" onClick={reload} disabled={loading}><RefreshCw size={12} /> {loading ? 'Computing…' : 'Recompute'}</button>
           </div>
           {error && <p className="notice notice-error" role="alert">{error}</p>}
-          {!preview && !error && <p className="muted">Loading preview…</p>}
+          {!preview && !error && (
+            <p className="muted" role="status">
+              {!d.disasterId ? 'Select a hurricane to load the preview.' : loading ? 'Loading evacuation preview…' : 'Loading preview…'}
+            </p>
+          )}
           {preview && (
             <>
               <div className="hx-plan-banner">
                 <div className="row">
-                  <span className={`badge ${livePublished ? 't-green' : algo === 'personalized' ? 't-blue' : 't-muted'}`}>
+                  <span className={`badge ${
+                    phase === 'active'
+                      ? (livePublished ? 't-green' : 't-blue')
+                      : phase === 'peace'
+                        ? (algo === 'personalized' ? 't-blue' : 't-muted')
+                        : phase === 'unavailable' ? 't-amber' : 't-muted'
+                  }`}>
                     {phase === 'active'
                       ? (algo === 'personalized' ? 'Published Haven plan' : 'Nearest-shelter baseline')
-                      : (algo === 'personalized' ? 'Haven plan preview' : 'Nearest-shelter baseline')}
+                      : phase === 'peace'
+                        ? (algo === 'personalized' ? 'Haven plan preview' : 'Nearest-shelter baseline')
+                        : phase === 'unavailable' ? 'Status unavailable' : 'Checking status'}
                   </span>
                   {phase === 'active' && <span className="badge t-red">Evacuation active</span>}
                 </div>
@@ -317,7 +367,11 @@ export default function EvacuationPreview() {
                     ? (algo === 'personalized'
                       ? 'This is the published Haven plan. Nearest-shelter figures stay available as the baseline comparison.'
                       : 'The Haven plan is published; this column is the nearest-shelter baseline for comparison only.')
-                    : 'No order is active. Compare both plans before issuing an evacuation order.'}
+                    : phase === 'peace'
+                      ? 'No order is active. Compare both plans before issuing an evacuation order.'
+                      : phase === 'unavailable'
+                        ? 'Hurricane status is unavailable, so the dashboard cannot confirm whether an evacuation order is active. Refresh before relying on the published plan.'
+                        : 'Checking whether an evacuation order is active. You can still review both plans while status loads.'}
                 </p>
               </div>
               <p className="hx-evac-headline">{comparisonHeadline(preview.naive, preview.personalized)}</p>
@@ -471,9 +525,13 @@ function PlacementOutcomes({ metrics }: { metrics: EvacuationMetrics }) {
     : (tally.confirmed ?? 0) === metrics.households
       ? 'good'
       : (tally.requiresIntervention ?? 0) > 0 ? 'bad' : 'neutral'
+  const reasons = Object.entries(metrics.placement_reasons ?? {})
+    .filter(([, count]) => typeof count === 'number' && Number.isFinite(count) && count > 0)
+    .sort((a, b) => (b[1] as number) - (a[1] as number))
   return (
     <>
-      <ul className="hx-evac-deltas" aria-label="Placement outcomes">
+      <p className="small muted" style={{ marginTop: 10 }}>Haven personalized placement outcomes</p>
+      <ul className="hx-evac-deltas" aria-label="Haven personalized placement outcomes">
         <DeltaCard
           label="Confirmed placements"
           value={value(tally.confirmed)}
@@ -496,6 +554,11 @@ function PlacementOutcomes({ metrics }: { metrics: EvacuationMetrics }) {
       <p className="small muted">
         Each household appears in one outcome. Resource deficits: {formatDeficits(deficits)}. Deficits count units, not households.
       </p>
+      {reasons.length > 0 && (
+        <p className="small muted">
+          Placement reasons: {reasons.map(([reason, count]) => `${reason.replace(/_/g, ' ')} ${(count as number).toLocaleString()}`).join(', ')}.
+        </p>
+      )}
     </>
   )
 }
@@ -524,6 +587,8 @@ function HouseholdDetail({ household, algo, shelterName, onClear }: {
 }) {
   const destination = household[algo]
   const needs = destination.unmet
+  const placement = placementStatus(destination.placement_status)
+  const reasons = destination.reasons ?? []
   return (
     <div className="hx-household-detail" role="status">
       <div className="r1">
@@ -531,10 +596,18 @@ function HouseholdDetail({ household, algo, shelterName, onClear }: {
         <span className="small muted">{household.people} {household.people === 1 ? 'person' : 'people'} · {household.has_car ? 'has a car' : 'no car'}</span>
       </div>
       <p className="small">
-        {algo === 'naive' ? 'Nearest-shelter' : 'Haven'} destination:{' '}
+        {algo === 'naive' ? 'Nearest-shelter' : 'Haven personalized'} destination:{' '}
         <b>{destination.shelter_id ? shelterName(destination.shelter_id) : 'No shelter assigned'}</b>
         {destination.distance_km != null ? ` · ${km(destination.distance_km)}` : ''}
       </p>
+      {placement && (
+        <div className="row" style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <span className={`badge ${PLACEMENT_TONE[placement]}`}>{PLACEMENT_LABEL[placement]}</span>
+          {reasons.map((reason) => (
+            <span key={reason} className="badge t-muted">{reason.replace(/_/g, ' ')}</span>
+          ))}
+        </div>
+      )}
       {needs.length > 0 ? (
         <div className="needs">
           <span className="small muted">Not compatible here:</span>

@@ -5,49 +5,58 @@ import { errorMessage } from './ops'
 
 export type Algo = 'naive' | 'personalized'
 
-// Canonical supports, in display order. Aliases are folded into these by
-// `canonicalRequirement`, so a preview that still reports `step_free_access` or
-// the legacy `wheelchair` counts once, as wheelchair access.
+// Canonical supports, in the backend contract's display order. Older spellings
+// are folded into these by `canonicalRequirement`, so a preview that still
+// reports `step_free_access`, `equipment_power` or `refrigeration` maps onto the
+// canonical support instead of being dropped.
 export const REQUIREMENTS: Requirement[] = [
-  'medication', 'medical_staff', 'wheelchair_accessible', 'equipment_power', 'refrigeration',
-  'pickup_required', 'pets', 'child_friendly', 'special_care',
+  'medication',
+  'medical_staff',
+  'wheelchair_accessible',
+  'pets',
+  'child_friendly',
+  'special_care',
+  'accessible_spaces',
+  'powered_spaces',
+  'refrigerated_spaces',
+  'pet_spaces',
 ]
 
 export const REQ_LABEL: Record<Requirement, string> = {
   medication: 'Medication',
   medical_staff: 'Medical staff',
   wheelchair_accessible: 'Step-free / wheelchair access',
-  step_free_access: 'Step-free / wheelchair access',
-  equipment_power: 'Powered equipment',
-  refrigeration: 'Refrigerated storage',
-  pickup_required: 'Pickup needed',
   pets: 'Pets',
   child_friendly: 'Child-friendly',
   special_care: 'Special care',
-  wheelchair: 'Step-free / wheelchair access',
+  accessible_spaces: 'Accessible spaces',
+  powered_spaces: 'Powered spaces',
+  refrigerated_spaces: 'Refrigerated spaces',
+  pet_spaces: 'Pet spaces',
 }
 export const REQ_UNMET_LABEL: Record<Requirement, string> = {
   medication: 'Medication not available',
   medical_staff: 'No medical staff',
   wheelchair_accessible: 'No step-free access',
-  step_free_access: 'No step-free access',
-  equipment_power: 'No power for equipment',
-  refrigeration: 'No refrigerated storage',
-  pickup_required: 'No pickup available',
   pets: 'Pets not allowed',
   child_friendly: 'Not child-friendly',
   special_care: 'No special care',
-  wheelchair: 'No step-free access',
+  accessible_spaces: 'No accessible spaces',
+  powered_spaces: 'No powered spaces',
+  refrigerated_spaces: 'No refrigerated spaces',
+  pet_spaces: 'No pet spaces',
 }
 
-const REQ_ALIAS: Partial<Record<Requirement, Requirement>> = {
+const REQ_ALIAS: Record<string, Requirement> = {
   step_free_access: 'wheelchair_accessible',
   wheelchair: 'wheelchair_accessible',
+  equipment_power: 'powered_spaces',
+  refrigeration: 'refrigerated_spaces',
 }
 
 /** Fold alias spellings onto the canonical support name. */
 export function canonicalRequirement(requirement: Requirement | string): Requirement {
-  return REQ_ALIAS[requirement as Requirement] ?? (requirement as Requirement)
+  return REQ_ALIAS[requirement] ?? (requirement as Requirement)
 }
 
 const readable = (requirement: string) => requirement.replace(/_/g, ' ')
@@ -103,27 +112,39 @@ export function useEvacuationPreview(disasterId: string | null, enabled = true) 
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const seq = useRef(0)
+  const disasterRef = useRef(disasterId)
+  disasterRef.current = disasterId
+  const enabledRef = useRef(enabled)
+  enabledRef.current = enabled
 
   const reload = useCallback(async () => {
-    if (!disasterId) return
+    // A callback from an earlier disaster/disabled render must never fetch or
+    // apply a response for the newly selected disaster.
+    if (!disasterId || disasterRef.current !== disasterId || !enabledRef.current) return
     const mine = ++seq.current
     setLoading(true)
     setError(null)
     try {
       const p = await api.getEvacuationPreview(disasterId)
-      if (seq.current === mine) setPreview(p)
+      if (seq.current === mine && disasterRef.current === disasterId) setPreview(p)
     } catch (e) {
-      if (seq.current === mine) setError(errorMessage(e))
+      if (seq.current === mine && disasterRef.current === disasterId) setError(errorMessage(e))
     } finally {
-      if (seq.current === mine) setLoading(false)
+      if (seq.current === mine && disasterRef.current === disasterId) setLoading(false)
     }
   }, [disasterId])
 
   useEffect(() => {
+    seq.current += 1
     setPreview(null)
-    if (!enabled) { seq.current++; setLoading(false); return }
-    reload()
-    return () => { seq.current++ }
+    setError(null)
+    if (!enabled || !disasterId) {
+      setLoading(false)
+      return
+    }
+    setLoading(false)
+    void reload()
+    return () => { seq.current += 1 }
   }, [disasterId, enabled, reload])
 
   return { preview, loading, error, reload }

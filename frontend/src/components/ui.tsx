@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import { ExternalLink, X } from 'lucide-react'
 import { api } from '../api'
 import type { Family } from '../api/types'
@@ -11,10 +11,14 @@ export function Modal({ title, onClose, children, wide }: { title: string; onClo
   const close = useRef(onClose)
   close.current = onClose
   useEffect(() => {
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && close.current()
     document.addEventListener('keydown', onKey)
     ref.current?.querySelector<HTMLElement>('input, select, textarea, button:not(.icon-btn)')?.focus()
-    return () => document.removeEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      if (previous?.isConnected) requestAnimationFrame(() => previous.focus())
+    }
   }, [])
   return (
     <div className="hx-modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
@@ -50,10 +54,48 @@ export function Seg<T extends string>({ value, options, onChange, label, classNa
   label: string
   className?: string
 }) {
+  const buttons = useRef<(HTMLButtonElement | null)[]>([])
+
+  const move = (from: number, delta: number) => {
+    if (!options.length) return
+    const next = (from + delta + options.length) % options.length
+    onChange(options[next][0])
+    buttons.current[next]?.focus()
+  }
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      event.preventDefault()
+      move(index, 1)
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      move(index, -1)
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      onChange(options[0][0])
+      buttons.current[0]?.focus()
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      const last = options.length - 1
+      onChange(options[last][0])
+      buttons.current[last]?.focus()
+    }
+  }
+
   return (
     <div className={`seg ${className}`} role="radiogroup" aria-label={label}>
-      {options.map(([v, text, cls = '', count]) => (
-        <button type="button" key={v} role="radio" aria-checked={value === v} className={cls} onClick={() => onChange(v)}>
+      {options.map(([v, text, cls = '', count], index) => (
+        <button
+          type="button"
+          key={v}
+          role="radio"
+          aria-checked={value === v}
+          tabIndex={value === v ? 0 : -1}
+          className={cls}
+          ref={(node) => { buttons.current[index] = node }}
+          onKeyDown={(event) => onKeyDown(event, index)}
+          onClick={() => onChange(v)}
+        >
           {text}
           {count != null && <span className="count">{count}</span>}
         </button>

@@ -49,7 +49,7 @@ export default function Layout() {
   return (
     <div className="hx">
       <aside className="hx-rail">
-        <Link to="/" className="hx-brand" style={{ color: 'inherit' }}>
+        <Link to="/" className="hx-brand" style={{ color: 'inherit' }} aria-label="Haven operations home">
           <img src="/haven-mark.svg" alt="" />
           <div><b>Haven</b><span>Operations</span></div>
         </Link>

@@ -50,14 +50,15 @@ export default function CommandCenter() {
   const unavailable = phase === 'unavailable'
   const { preview, loading, error, reload } = useEvacuationPreview(d.disasterId)
 
-  // Refresh the charts when the phase flips or a shelter's capacity changes, not on every poll.
+  // Refresh the charts when the phase flips, a shelter changes, or a completed
+  // data poll arrives (which is how household edits become visible here).
   const shelterKey = d.shelters.map((s) => `${s.id}:${s.status}:${s.capacity.total_people}:${s.capacity.available_people}`).join('|')
   const seen = useRef<string | null>(null)
   useEffect(() => {
-    const key = `${phase}|${shelterKey}`
+    const key = `${d.disasterId}|${phase}|${shelterKey}|${d.lastSync ?? ''}`
     if (seen.current !== null && seen.current !== key && phase) reload()
     if (phase) seen.current = key
-  }, [phase, shelterKey, reload])
+  }, [d.disasterId, phase, shelterKey, d.lastSync, reload])
 
   const m = preview?.personalized
   const confirmed = confirmedStat(m)
@@ -70,7 +71,11 @@ export default function CommandCenter() {
   const shelterName = (id: string) => d.shelters.find((s) => s.id === id)?.name ?? 'one shelter'
   const openShelters = d.shelters.filter((s) => s.status !== 'closed')
   const capacity = openShelters.reduce((t, s) => t + s.capacity.total_people, 0)
-  const chartState = error ? `Charts could not be loaded: ${error}` : !m ? (loading ? 'Loading…' : 'No data yet.') : null
+  const chartState = error
+    ? `Charts could not be loaded: ${error}`
+    : !m
+      ? (loading ? 'Loading…' : !d.disasterId ? 'Select a hurricane to load charts.' : 'No data yet.')
+      : null
   const loadTitle = active ? 'Shelter load in the Haven plan' : peace ? 'Planned shelter load' : 'Shelter load'
   const loadSub = active
     ? 'Planned placements at each shelter against its capacity. Not confirmed arrivals.'
@@ -293,10 +298,10 @@ function PlacementOutcomesPanel({ metrics }: { metrics: EvacuationMetrics }) {
     { key: 'intervention', label: 'Requires intervention', value: tally.requiresIntervention ?? 0, level: 'lvl-over' },
   ]
   return (
-    <section className="hx-panel" aria-label="Placement outcomes" style={{ marginTop: 14 }}>
+    <section className="hx-panel" aria-label="Haven personalized placement outcomes" style={{ marginTop: 14 }}>
       <div className="hx-panel-title">
         <h2>Placement outcomes</h2>
-        <span className="small muted">Each household counted once</span>
+        <span className="small muted">Haven personalized · each household counted once</span>
       </div>
       {tally.reported ? (
         <ul className="hx-bars tight" aria-label="Households by placement outcome">
@@ -322,27 +327,29 @@ function PlacementOutcomesPanel({ metrics }: { metrics: EvacuationMetrics }) {
 
 // Paired bars per measure, each pair on its own scale. Travel is shown as a trade-off, not a score.
 function Comparison({ haven, nearest }: { haven: EvacuationMetrics; nearest: EvacuationMetrics }) {
-  const groups: { label: string; a: number; b: number; fmt: (v: number) => string }[] = [
-    { label: COMPATIBILITY_MISMATCH_LABEL, a: haven.unmet_households, b: nearest.unmet_households, fmt: n },
-    { label: 'People over shelter capacity', a: haven.people_over_capacity, b: nearest.people_over_capacity, fmt: n },
-    { label: 'Average travel', a: haven.travel.mean_km ?? 0, b: nearest.travel.mean_km ?? 0, fmt: (v) => km(v) },
+  const countFmt = (v: number | null) => (v == null ? '—' : n(v))
+  const groups: { label: string; a: number | null; b: number | null; fmt: (v: number | null) => string }[] = [
+    { label: COMPATIBILITY_MISMATCH_LABEL, a: haven.unmet_households, b: nearest.unmet_households, fmt: countFmt },
+    { label: 'People over shelter capacity', a: haven.people_over_capacity, b: nearest.people_over_capacity, fmt: countFmt },
+    { label: 'Average travel', a: haven.travel.mean_km, b: nearest.travel.mean_km, fmt: km },
   ]
+  const width = (value: number | null, max: number) => (value == null ? 0 : (value / max) * 100)
   return (
     <div className="hx-compare-chart">
       {groups.map((g) => {
-        const max = Math.max(g.a, g.b) || 1
+        const max = Math.max(g.a ?? 0, g.b ?? 0) || 1
         return (
           <div key={g.label} className="grp">
             <div className="glbl">{g.label}</div>
             <ul className="hx-bars tight">
               <li title={`Haven: ${g.fmt(g.a)}`}>
                 <span className="lbl">Haven</span>
-                <span className="plot"><i className="fill haven" style={{ width: `${(g.a / max) * 100}%` }} /></span>
+                <span className="plot"><i className="fill haven" style={{ width: `${width(g.a, max)}%` }} /></span>
                 <span className="val">{g.fmt(g.a)}</span>
               </li>
               <li title={`Nearest shelter: ${g.fmt(g.b)}`}>
                 <span className="lbl">Nearest shelter</span>
-                <span className="plot"><i className="fill nearest" style={{ width: `${(g.b / max) * 100}%` }} /></span>
+                <span className="plot"><i className="fill nearest" style={{ width: `${width(g.b, max)}%` }} /></span>
                 <span className="val">{g.fmt(g.b)}</span>
               </li>
             </ul>

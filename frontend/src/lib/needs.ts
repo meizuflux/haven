@@ -72,3 +72,13 @@ export function planningNeedTags(family: Family): NeedTag[] {
 }
 
 export const hasPlanningNeeds = (family: Family) => planningNeedTags(family).length > 0
+
+/**
+ * Keep the pet count and pets flag coherent when the checkbox is toggled.
+ * Re-checking after an unchecked box (which recorded zero animals) returns the
+ * count to unknown instead of claiming the household still has none.
+ */
+export function petsPatch(needs: FamilyNeeds, checked: boolean): Partial<FamilyNeeds> {
+  if (!checked) return { pets: false, pet_count: 0 }
+  return needs.pet_count === 0 ? { pets: true, pet_count: null } : { pets: true }
+}

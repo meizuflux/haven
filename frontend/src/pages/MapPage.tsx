@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { Plus, Search } from 'lucide-react'
 import type { MapLayers, Shelter, ShelterInput } from '../api/types'
 import { useData } from '../data'
 import { RESOURCE_KEYS, emptyShelter } from '../lib/constants'
 import { cap, timeAgo } from '../lib/format'
+import { isValidCoordinate, validLocation } from '../lib/geo'
 import { LEVEL_TEXT, capabilityTags, occupancy, shelterLevel } from '../lib/ops'
 import OpsMap, { LayerPanel } from '../components/OpsMap'
 import ShelterEditor from '../components/ShelterEditor'
@@ -33,6 +34,19 @@ export default function MapPage() {
   const [query, setQuery] = useState('')
   const [active, setActive] = useState<FilterKey[]>([])
   const { families, error: familyError } = useAllFamilies(d.disasterId, layers.families)
+  const disasterRef = useRef(d.disasterId)
+  disasterRef.current = d.disasterId
+  const prevDisaster = useRef(d.disasterId)
+
+  // An open editor or selection belongs to one disaster. Drop it as soon as the
+  // operator switches hurricanes so stale edits cannot target another incident.
+  useEffect(() => {
+    if (prevDisaster.current === d.disasterId) return
+    prevDisaster.current = d.disasterId
+    setForm(null)
+    setSelectedId(null)
+    setFocus(null)
+  }, [d.disasterId])
 
   const openForm = useCallback((shelter: Shelter | null) => {
     if (shelter) {
@@ -50,7 +64,7 @@ export default function MapPage() {
         },
       })
       setSelectedId(shelter.id)
-      setFocus([shelter.location.latitude, shelter.location.longitude])
+      setFocus(validLocation(shelter.location) ? [shelter.location.latitude, shelter.location.longitude] : null)
     } else if (d.disasterId) {
       setForm({ id: null, draft: emptyShelter(d.disasterId) })
       setSelectedId(null)
@@ -65,7 +79,7 @@ export default function MapPage() {
       const s = d.shelters.find((x) => x.id === sid)
       if (s) {
         setSelectedId(sid)
-        setFocus([s.location.latitude, s.location.longitude])
+        setFocus(validLocation(s.location) ? [s.location.latitude, s.location.longitude] : null)
         if (params.get('edit')) openForm(s)
         setParams({}, { replace: true })
       }
@@ -73,7 +87,7 @@ export default function MapPage() {
       const r = d.reports.find((x) => x.id === rid)
       if (r) {
         setLayers((l) => ({ ...l, reports: true }))
-        if (r.location) setFocus([r.location.latitude, r.location.longitude])
+        if (validLocation(r.location)) setFocus([r.location.latitude, r.location.longitude])
         setParams({}, { replace: true })
       }
     }
@@ -82,20 +96,28 @@ export default function MapPage() {
   const select = (id: string) => {
     setSelectedId(id)
     const s = d.shelters.find((x) => x.id === id)
-    if (s) setFocus([s.location.latitude, s.location.longitude])
+    if (s && validLocation(s.location)) setFocus([s.location.latitude, s.location.longitude])
     document.getElementById(`hx-sh-${id}`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
   }
   const setDraft = (fn: (draft: ShelterInput) => ShelterInput) => setForm((f) => (f ? { ...f, draft: fn(f.draft) } : f))
   const save = async (draft: ShelterInput) => {
     if (!form) return
     const id = form.id
+    const formDisaster = form.draft.disaster_id
     const { name, address, location, status, capacity, resources } = draft
+    if (!isValidCoordinate(location.latitude, location.longitude)) {
+      throw new Error('Enter a latitude between -90 and 90 and a longitude between -180 and 180.')
+    }
     const capabilities = { ...draft.capabilities, special_care_notes: draft.capabilities.special_care_notes?.trim() || null }
-    const saved = await d.mutate((client, disasterId) =>
-      id
+    const saved = await d.mutate((client, disasterId) => {
+      if (disasterId !== formDisaster) {
+        throw new Error('The selected hurricane changed. Reopen this shelter to edit it.')
+      }
+      return id
         ? client.updateShelter(id, { name, address, location, status, capacity, capabilities, resources })
-        : client.createShelter({ ...draft, capabilities, disaster_id: disasterId }),
-    )
+        : client.createShelter({ ...draft, capabilities, disaster_id: disasterId })
+    })
+    if (disasterRef.current !== formDisaster) return
     setForm(null)
     setSelectedId(saved.id)
   }
@@ -121,7 +143,7 @@ export default function MapPage() {
 
       <aside className="hx-side">
         {form ? (
-          <ShelterEditor key={form.id || 'new'} draft={form.draft} setDraft={setDraft} isNew={!form.id} onCancel={() => setForm(null)} onSave={save} />
+          <ShelterEditor key={`${d.disasterId}:${form.id || 'new'}`} draft={form.draft} setDraft={setDraft} isNew={!form.id} onCancel={() => setForm(null)} onSave={save} />
         ) : (
           <>
             <div className="hx-list-head">
@@ -140,8 +162,7 @@ export default function MapPage() {
                 {FILTER_KEYS.map((k) => <button key={k} className="chip" aria-pressed={active.includes(k)} onClick={() => toggle(k)}>{FILTERS[k].label}</button>)}
               </div>
             </div>
-            <ul className="hx-shelters">
-              {shown.length === 0 && <Empty>No shelters match.</Empty>}
+            {shown.length === 0 ? <Empty>No shelters match.</Empty> : <ul className="hx-shelters">
               {shown.map((s) => {
                 const level = shelterLevel(s)
                 return (
@@ -150,7 +171,14 @@ export default function MapPage() {
                       <div className="r1"><span className="nm">{s.name}</span><span className={`lv lvl-text-${level}`}>{LEVEL_TEXT[level]}</span></div>
                       <div className="addr">{s.address}</div>
                       <div className="cap"><Meter value={occupancy(s)} level={level} thin /><span><b>{Math.max(0, s.capacity.available_people).toLocaleString()}</b> of {s.capacity.total_people.toLocaleString()} free</span></div>
-                      <div className="hx-res">{RESOURCE_KEYS.map((k) => <span key={k} className={`r-${s.resources[k] || 'unknown'}`} title={`${cap(k)}: ${s.resources[k] || 'unknown'}`}>{cap(k)}</span>)}</div>
+                      <div className="hx-res">{RESOURCE_KEYS.map((k) => {
+                        const availability = s.resources[k] || 'unknown'
+                        return (
+                          <span key={k} className={`r-${availability}`} title={`${cap(k)}: ${availability}`} aria-label={`${cap(k)}: ${availability}`}>
+                            {cap(k)}<span className="sr-only">: {availability}</span>
+                          </span>
+                        )
+                      })}</div>
                       <div className="hx-tags">
                         {capabilityTags(s).map((t) => <span key={t} className="hx-tag">{t}</span>)}
                         {s.capabilities.medical_staff.map((m) => <span key={m} className="hx-tag med">{cap(m)}</span>)}
@@ -172,7 +200,7 @@ export default function MapPage() {
                   </li>
                 )
               })}
-            </ul>
+            </ul>}
           </>
         )}
       </aside>

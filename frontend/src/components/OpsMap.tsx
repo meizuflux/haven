@@ -7,6 +7,7 @@ import './operator.css'
 import type { Family, Location, MapLayers, Report, Shelter } from '../api/types'
 import { DEFAULT_CENTER, REPORT_TYPES, RESOURCE_KEYS } from '../lib/constants'
 import { cap, timeAgo } from '../lib/format'
+import { isValidCoordinate, validPoint } from '../lib/geo'
 import { LEVEL_TEXT, occupancy, shelterLevel } from '../lib/ops'
 
 // OpenStreetMap tiles, darkened in CSS (.hx-tiles) so no tile API key is needed.
@@ -46,8 +47,25 @@ function FitToData({ points, fitKey }: { points: [number, number][]; fitKey: str
   const fitted = useRef<string | null>(null)
   useEffect(() => {
     if (!points.length || fitted.current === fitKey) return
-    map.fitBounds(points, { padding: [60, 60], maxZoom: 14 })
-    fitted.current = fitKey
+    // Wait for the map container to finish laying out before fitting; fitting a
+    // zero-sized map leaves the viewport at the default centre.
+    let frame = 0
+    let timer = 0
+    const run = () => {
+      frame = requestAnimationFrame(() => {
+        if (!map.getContainer().isConnected) return
+        map.invalidateSize()
+        map.fitBounds(points, { padding: [60, 60], maxZoom: 14 })
+        fitted.current = fitKey
+      })
+    }
+    if (typeof map.whenReady === 'function') {
+      let cancelled = false
+      map.whenReady(() => { if (!cancelled) run() })
+      return () => { cancelled = true; cancelAnimationFrame(frame); window.clearTimeout(timer) }
+    }
+    timer = window.setTimeout(run, 0)
+    return () => { cancelAnimationFrame(frame); window.clearTimeout(timer) }
   }, [points, fitKey, map])
   return null
 }
@@ -55,7 +73,9 @@ function FitToData({ points, fitKey }: { points: [number, number][]; fitKey: str
 function FlyTo({ target }: { target: [number, number] | null | undefined }) {
   const map = useMap()
   useEffect(() => {
-    if (target) map.flyTo(target, Math.max(map.getZoom(), 14), { duration: 0.6 })
+    if (target && isValidCoordinate(target[0], target[1])) {
+      map.flyTo(target, Math.max(map.getZoom(), 14), { duration: 0.6 })
+    }
   }, [target, map])
   return null
 }
@@ -105,14 +125,23 @@ export default function OpsMap({
 }: OpsMapProps) {
   const [tilesFailed, setTilesFailed] = useState(false)
   const points = useMemo(() => {
-    const pts: [number, number][] = [
-      ...shelters.map((s): [number, number] => [s.location.latitude, s.location.longitude]),
-      ...families.map((f): [number, number] => [f.location.latitude, f.location.longitude]),
-    ]
-    if (home) pts.push([home.latitude, home.longitude])
-    if (extraPoints) pts.push(...extraPoints)
+    const pts: [number, number][] = []
+    const add = (lat: unknown, lng: unknown) => {
+      const point = validPoint(lat, lng)
+      if (point) pts.push(point)
+    }
+    for (const s of shelters) add(s.location?.latitude, s.location?.longitude)
+    for (const f of families) add(f.location?.latitude, f.location?.longitude)
+    if (layers.reports) for (const r of reports) if (r.location) add(r.location.latitude, r.location.longitude)
+    if (home) add(home.latitude, home.longitude)
+    if (extraPoints) for (const [lat, lng] of extraPoints) add(lat, lng)
     return pts
-  }, [shelters, families, home, extraPoints])
+  }, [shelters, families, reports, layers.reports, home, extraPoints])
+
+  const linePoints = useMemo(
+    () => (line ?? []).filter(([lat, lng]) => isValidCoordinate(lat, lng)),
+    [line],
+  )
 
   return (
     <div className={`hx-map ${picking ? 'is-picking' : ''}`}>
@@ -133,9 +162,9 @@ export default function OpsMap({
         <FlyTo target={focus} />
         {picking && <ClickToPick onPick={onPick} />}
 
-        {line && <Polyline positions={line} pathOptions={{ color: '#5b9cf0', weight: 2, dashArray: '6 6', opacity: 0.9 }} />}
+        {linePoints.length > 1 && <Polyline positions={linePoints} pathOptions={{ color: '#5b9cf0', weight: 2, dashArray: '6 6', opacity: 0.9 }} />}
 
-        {layers.families && families.map((f) => {
+        {layers.families && families.filter((f) => isValidCoordinate(f.location?.latitude, f.location?.longitude)).map((f) => {
           const kind = familyKind(f)
           return (
             <CircleMarker key={f.id} center={[f.location.latitude, f.location.longitude]} radius={kind === 'med' ? 3.8 : 3.2}
@@ -155,7 +184,7 @@ export default function OpsMap({
           )
         })}
 
-        {layers.reports && reports.map((r) => r.location && (
+        {layers.reports && reports.map((r) => r.location && isValidCoordinate(r.location.latitude, r.location.longitude) && (
           <Marker key={r.id} position={[r.location.latitude, r.location.longitude]} icon={reportIcon(r)}>
             {popups && !picking && (
               <Popup>
@@ -168,7 +197,7 @@ export default function OpsMap({
           </Marker>
         ))}
 
-        {layers.shelters && shelters.map((s) => (
+        {layers.shelters && shelters.filter((s) => isValidCoordinate(s.location?.latitude, s.location?.longitude)).map((s) => (
           <Marker key={s.id} position={[s.location.latitude, s.location.longitude]} icon={shelterIcon(s, s.id === selectedId)}
             zIndexOffset={s.id === selectedId ? 1000 : 500}
             eventHandlers={{ click: () => { if (!picking) onSelect?.(s.id) } }}>
@@ -178,14 +207,17 @@ export default function OpsMap({
                 <div className="pop-title">{s.name}</div>
                 <div className="pop-meta">{s.address}</div>
                 <div className="pop-meta">{LEVEL_TEXT[shelterLevel(s)]}, {s.capacity.available_people} of {s.capacity.total_people} spaces free</div>
-                <div className="pop-row">{RESOURCE_KEYS.map((k) => <span key={k} className={`badge ${RES_TONE[s.resources[k]] || 't-muted'}`}>{cap(k)}</span>)}</div>
+                <div className="pop-row">{RESOURCE_KEYS.map((k) => {
+                  const availability = s.resources[k] || 'unknown'
+                  return <span key={k} className={`badge ${RES_TONE[availability] || 't-muted'}`} title={`${cap(k)}: ${availability}`}>{cap(k)}: {availability}</span>
+                })}</div>
               </Popup>
             )}
           </Marker>
         ))}
 
-        {home && <Marker position={[home.latitude, home.longitude]} icon={homeIcon}><Tooltip direction="top" offset={[0, -8]}>Household location</Tooltip></Marker>}
-        {picking && draftLocation && <Marker position={[draftLocation.latitude, draftLocation.longitude]} icon={draftIcon} />}
+        {home && isValidCoordinate(home.latitude, home.longitude) && <Marker position={[home.latitude, home.longitude]} icon={homeIcon}><Tooltip direction="top" offset={[0, -8]}>Household location</Tooltip></Marker>}
+        {picking && draftLocation && isValidCoordinate(draftLocation.latitude, draftLocation.longitude) && <Marker position={[draftLocation.latitude, draftLocation.longitude]} icon={draftIcon} />}
         {children}
       </MapContainer>
       {tilesFailed && (

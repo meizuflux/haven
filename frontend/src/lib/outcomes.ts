@@ -12,15 +12,9 @@
 // - `resource_deficits` counts units by which known demand exceeds a quantified
 //   shelter count. Missing resource keys are zero within a reported map. These
 //   units are not households and must not be added to outcome counts.
-import type { EvacuationMetrics, PlacementStatus } from '../api/types'
+import type { EvacuationMetrics, PlacementOutcomes, ResourceDeficitMap } from '../api/types'
 
-export type PlacementOutcomes = Partial<Record<PlacementStatus, number>>
-export type ResourceDeficits = Record<string, number | null | undefined>
-
-type MetricsWithOutcomes = EvacuationMetrics & {
-  placement_outcomes?: PlacementOutcomes | null
-  resource_deficits?: ResourceDeficits | null
-}
+export type { PlacementOutcomes, ResourceDeficitMap as ResourceDeficits }
 
 /** Narrow wording for `unmet_households`; never "every need met". */
 export const COMPATIBILITY_MISMATCH_LABEL = 'Household compatibility mismatches'
@@ -55,7 +49,7 @@ export type PlacementTally = {
  * means the server did not report outcomes and every figure stays unknown.
  */
 export function placementTally(metrics: EvacuationMetrics): PlacementTally {
-  const outcomes = (metrics as MetricsWithOutcomes).placement_outcomes
+  const outcomes = metrics.placement_outcomes
   if (!isMap(outcomes)) {
     return { reported: false, confirmed: null, provisional: null, requiresIntervention: null, total: null }
   }
@@ -80,7 +74,7 @@ export type DeficitSummary = { reported: boolean; rows: DeficitRow[] }
  * stays unknown.
  */
 export function resourceDeficitRows(metrics: EvacuationMetrics): DeficitSummary {
-  const deficits = (metrics as MetricsWithOutcomes).resource_deficits
+  const deficits = metrics.resource_deficits
   if (!isMap(deficits)) return { reported: false, rows: [] }
   const keys = [...RESOURCE_ORDER, ...Object.keys(deficits).filter((key) => !RESOURCE_ORDER.includes(key))]
   const rows: DeficitRow[] = []
