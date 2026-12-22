@@ -1,14 +1,72 @@
 <p align="center">
-  <img src="frontend/public/haven-mark.svg" alt="Haven logo" width="200" height="200" />
+  <img src="frontend/public/haven-mark.svg" alt="Haven logo" width="80" height="80" />
 </p>
 
 <h1 align="center">Haven</h1>
 
-<p align="center">Disaster response coordination for government operations teams.</p>
+<p align="center">Hurricane evacuation planning for emergency teams and households.</p>
 
 <p align="center"><a href="https://github.com/meizuflux/haven/actions/workflows/backend.yml"><img src="https://github.com/meizuflux/haven/actions/workflows/backend.yml/badge.svg" alt="CI" /></a></p>
 
-Haven is a disaster response coordination project. It brings together a government operations dashboard and an API for managing family profiles, shelters, allocation plans, alerts, official updates, and reports.
+<p align="center">
+  <a href="#try-haven">Try Haven locally</a> ·
+  <a href="backend/README.md#coordinated-allocation-and-plan-changes">How allocation works</a> ·
+  <a href="#development-and-checks">Development</a>
+</p>
+
+The closest shelter to Haven’s demo family has no medical staff. The family needs insulin, a wheelchair-accessible entrance, and space for a pet. They also have no car. **Which shelter can support the whole family?**
+
+Haven lets emergency teams compare shelter assignments across a region and publish a plan. Residents can update their needs, see their assigned shelter, and request help from the mobile app.
+
+| Nearest shelter | Haven personalized |
+| :---: | :---: |
+| ![Households moving to the closest shelter, with incompatible matches in red](docs/screenshots/nearest.gif) | ![Households moving to shelters matched to their needs](docs/screenshots/evacuation.gif) |
+
+Each dot represents a household. **Red** means the shelter lacks support the household needs. **Green** means the shelter meets its listed needs. **Gray** marks households with no special needs.
+
+*Golden Gate Estates simulation with 1,000 synthetic households and the demo family. Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).*
+
+## What changes when you match shelters to households?
+
+In a simulated evacuation of **1,000 households (2,747 people) across nine shelters**, Haven matched every household to a shelter that met its listed needs. The tradeoff was an extra **1.59 km** of travel on average.
+
+| Outcome | Nearest shelter | Haven |
+| :--- | ---: | ---: |
+| Households with unmet needs | 535 | 0 |
+| People over shelter capacity | 308 | 0 |
+| Overcrowded shelters | 2 | 0 |
+| Mean travel distance | 2.54 km | 4.13 km |
+| Mean distance for households without a car | 2.42 km | 3.83 km |
+
+These results describe one [synthetic scenario](docs/synthetic-household-assumptions.md) with seed 42. Real shortages can leave needs unmet. The [allocation experiments](backend/README.md#allocation-experiments) also cover reduced capacity, medical outages, and shelter closures.
+
+<details>
+<summary>Reproduce the comparison with Python 3.14 and uv</summary>
+
+From the repository root, run the [comparison script](backend/scripts/compare_naive.py) against the synthetic dataset.
+
+```sh
+cd backend
+UV_PYTHON=3.14 uv run --locked python scripts/compare_naive.py
+```
+
+The report breaks down unmet needs by category and shows the load at each shelter. The solver has a time limit, so distances and individual assignments can vary between runs.
+
+</details>
+
+## Try Haven
+
+With [Node.js 22](https://nodejs.org/), [uv](https://docs.astral.sh/uv/), and Python 3.14 available, run this from the repository root.
+
+```sh
+node scripts/demo-smoke/run.mjs --serve
+```
+
+1. Open the printed URL and select **Try Haven**. No sign-in is required.
+2. In the operator dashboard, compare the nearest shelters with Haven’s proposed assignments. Look for shelters over capacity.
+3. Switch to **Resident view** to see the demo family’s plan. Send a help request, then switch back to the dashboard to see it from the operator’s side.
+
+Each browser profile gets a private copy of the demo data. **Reset demo** restores your copy. See [local demo details](#local-demo-details) for installation, storage, and cleanup.
 
 ## Project structure
 
@@ -67,15 +125,9 @@ npm start          # press w for web, or scan the QR code with Expo Go
 
 Sign in with `family@family.com` (password `family`) in live development. `just demo-data` seeds that account with a household (`demo_family_resident`: 2 adults, 1 child, a pet, insulin, a wheelchair-accessible entrance need, no car) placed where the nearest shelter lacks medical staff, so nearest-shelter routing fails it and Haven's plan finds a compatible shelter. Register a new account to exercise profile creation independently. The public demo serves the same Expo web export under `/resident/` on the main origin; native builds and Expo Go call the API directly and do not use the browser session cookie.
 
-## Run the complete demo locally
+## Local demo details
 
-One command builds the landing page and dashboard, builds the resident Expo web export, seeds an isolated disposable database, and serves everything with the API on one local origin until you stop it:
-
-```sh
-node scripts/demo-smoke/run.mjs --serve
-```
-
-It prints the local URL and serves `/`, `/dashboard/`, `/resident/` (including `/app/` redirects), and `/api/`. Press Ctrl-C to stop the server and child processes. The launcher runs `npm ci --no-audit --no-fund` in `frontend/` or `app/` only when that app's `node_modules/.bin` is missing, runs `UV_PYTHON=3.14 uv sync --locked` in `backend/`, and limits Expo to two workers by default (`HAVEN_EXPO_MAX_WORKERS`). It first clears `.runtime/demo-smoke/report.json`, `access.jsonl`, `artifacts/`, and both isolated SQLite files. The configured databases live only under `.runtime/demo-smoke/db/`, and per-browser copies live in private temporary session storage; the command does not deploy anything or touch a database outside those locations. The browser walkthrough is `node scripts/demo-smoke/run.mjs`; it uses the same automatic locked install and rebuilds the isolated runtime, so no separate `npm install` step is needed.
+The [demo launcher](scripts/demo-smoke/run.mjs) builds both web clients, seeds an isolated database, and starts the API. It prints the local URL and serves `/`, `/dashboard/`, `/resident/` (including `/app/` redirects), and `/api/`. Press Ctrl-C to stop the server and child processes. The launcher runs `npm ci --no-audit --no-fund` in `frontend/` or `app/` only when that app's `node_modules/.bin` is missing, runs `UV_PYTHON=3.14 uv sync --locked` in `backend/`, and limits Expo to two workers by default (`HAVEN_EXPO_MAX_WORKERS`). It first clears `.runtime/demo-smoke/report.json`, `access.jsonl`, `artifacts/`, and both isolated SQLite files. The configured databases live only under `.runtime/demo-smoke/db/`, and per-browser copies live in private temporary session storage; the command does not deploy anything or touch a database outside those locations. The browser walkthrough is `node scripts/demo-smoke/run.mjs`; it uses the same automatic locked install and rebuilds the isolated runtime, so no separate `npm install` step is needed.
 
 The demo uses server-side sessions: the first visit creates an opaque HttpOnly cookie and a private copy of the seed. Refresh and same-profile tabs resume that copy; **Reset demo** replaces only that copy. The seeded file is never modified. See [anonymous demo sessions](backend/README.md#anonymous-demo-sessions) for the cookie, header, origin, expiry, and capacity rules.
 
